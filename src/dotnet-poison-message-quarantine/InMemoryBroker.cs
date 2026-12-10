@@ -1,0 +1,94 @@
+using System.Collections.Concurrent;
+
+namespace PoisonMessageQuarantine;
+
+/// <summary>
+/// A minimal in-memory broker with named queues, acknowledgements and redelivery counting.
+/// Intended for tests and local experiments of consumer behavior.
+/// </summary>
+public sealed class InMemoryBroker
+{
+    private readonly ConcurrentDictionary<string, ConcurrentQueue<MessageEnvelope>> _queues = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<(string Queue, string Id), MessageEnvelope> _inFlight = new();
+
+    /// <summary>Publishes a message to a queue. The envelope's source is set to the queue name.</summary>
+    public void Publish(string queue, IMessageEnvelope envelope)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(queue);
+        ArgumentNullException.ThrowIfNull(envelope);
+        var copy = new MessageEnvelope(envelope.MessageId, queue, envelope.Payload, envelope.Headers, Math.Max(1, envelope.DeliveryAttempt));
+        GetQueue(queue).Enqueue(copy);
+    }
+
+    /// <summary>Gets the number of messages waiting (not in flight) in a queue.</summary>
+    public int Count(string queue) => GetQueue(queue).Count;
+
+    /// <summary>Gets the number of delivered but unacknowledged messages.</summary>
+    public int InFlightCount => _inFlight.Count;
+
+    /// <summary>Takes the next message; it stays in flight until acked or nacked.</summary>
+    public bool TryReceive(string queue, out IMessageEnvelope? envelope)
+    {
+        if (GetQueue(queue).TryDequeue(out var message))
+        {
+            _inFlight[(queue, message.MessageId)] = message;
+            envelope = message;
+            return true;
+        }
+
+        envelope = null;
+        return false;
+    }
+
+    /// <summary>Acknowledges and forgets an in-flight message.</summary>
+    public bool Ack(string queue, string messageId) => _inFlight.TryRemove((queue, messageId), out _);
+
+    /// <summary>Returns an in-flight message to its queue with the delivery attempt incremented.</summary>
+    public bool Nack(string queue, string messageId)
+    {
+        if (!_inFlight.TryRemove((queue, messageId), out var message))
+        {
+            return false;
+        }
+
+        GetQueue(queue).Enqueue(message with { DeliveryAttempt = message.DeliveryAttempt + 1 });
+        return true;
+    }
+
+    /// <summary>
+    /// Drains a queue through a decorated handler: success and quarantine acknowledge, retry nacks
+    /// (redelivering with a higher attempt). Stops when the queue is empty.
+    /// </summary>
+    public async Task<ConsumerStats> DrainAsync(
+        string queue,
+        Func<IMessageEnvelope, CancellationToken, Task<ConsumeResult>> handler,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        int ok = 0, retried = 0, quarantined = 0;
+        while (TryReceive(queue, out var envelope))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var result = await handler(envelope!, cancellationToken).ConfigureAwait(false);
+            switch (result.Outcome)
+            {
+                case ConsumeOutcome.Retry:
+                    retried++;
+                    Nack(queue, envelope!.MessageId);
+                    break;
+                case ConsumeOutcome.Quarantined:
+                    quarantined++;
+                    Ack(queue, envelope!.MessageId);
+                    break;
+                default:
+                    ok++;
+                    Ack(queue, envelope!.MessageId);
+                    break;
+            }
+        }
+
+        return new ConsumerStats(ok, retried, quarantined);
+    }
+
+    private ConcurrentQueue<MessageEnvelope> GetQueue(string queue) => _queues.GetOrAdd(queue, _ => new ConcurrentQueue<MessageEnvelope>());
+}
