@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 namespace PoisonMessageQuarantine.Tests;
 
 public class ReplayAndSchemaTests
@@ -65,6 +67,34 @@ public class ReplayAndSchemaTests
         Assert.Equal(1, report.Replayed);
         Assert.Equal(0, calls);
         Assert.NotNull(await db.Store.GetAsync("m1", "orders"));
+    }
+
+    [Fact]
+    public async Task Replay_ConcurrentRuns_DeliverEachMessageExactlyOnce()
+    {
+        using var db = new TempDatabase();
+        const int messageCount = 200;
+        for (var i = 0; i < messageCount; i++)
+        {
+            await db.Store.UpsertAsync(Samples.Message($"m{i}", $"fp{i % 5}"));
+        }
+
+        var deliveries = new ConcurrentBag<string>();
+        Task<ReplayReport> RunReplay() => new QuarantineReplayer(db.Store).ReplayAsync(
+            new ReplayPolicy(),
+            async (env, ct) =>
+            {
+                deliveries.Add(env.MessageId);
+                await Task.Delay(1, ct);
+            });
+
+        var reports = await Task.WhenAll(RunReplay(), RunReplay());
+
+        var deliveryCounts = deliveries.GroupBy(id => id).ToDictionary(g => g.Key, g => g.Count());
+        Assert.Equal(messageCount, deliveryCounts.Count);
+        Assert.All(deliveryCounts, pair => Assert.Equal(1, pair.Value));
+        Assert.Equal(messageCount, reports[0].Replayed + reports[1].Replayed);
+        Assert.Empty(await db.Store.ListAsync(QuarantineFilter.All));
     }
 
     private const string Schema = """

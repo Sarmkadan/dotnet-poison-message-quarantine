@@ -58,6 +58,19 @@ public interface IQuarantineStore
     /// <summary>Increments the replay counter of a message.</summary>
     Task MarkReplayedAsync(string messageId, string source, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Atomically takes a replay lease on a message until <paramref name="leaseUntil"/>. Succeeds only if the
+    /// message exists and holds no lease or its lease has already expired. Returns false if the message is
+    /// missing or currently leased by another replayer.
+    /// </summary>
+    Task<bool> TryClaimForReplayAsync(string messageId, string source, DateTimeOffset leaseUntil, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Releases a lease taken by <see cref="TryClaimForReplayAsync"/>. Has no effect if the message is no longer
+    /// leased until exactly <paramref name="leaseUntil"/>, so a lease that expired and was re-taken is left intact.
+    /// </summary>
+    Task ReleaseReplayClaimAsync(string messageId, string source, DateTimeOffset leaseUntil, CancellationToken cancellationToken = default);
+
     /// <summary>Deletes all messages last seen before the given instant. Returns the number deleted.</summary>
     Task<int> PurgeAsync(DateTimeOffset lastSeenBefore, CancellationToken cancellationToken = default);
 }

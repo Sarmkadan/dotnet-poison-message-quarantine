@@ -25,6 +25,9 @@ public sealed record ReplayReport(int Replayed, int Failed, int Skipped, IReadOn
 /// <summary>Moves quarantined messages back to a target handler or publisher according to a <see cref="ReplayPolicy"/>.</summary>
 public sealed class QuarantineReplayer
 {
+    /// <summary>How long a message stays claimed by one replayer; bounds the wait if that replayer crashes mid-delivery.</summary>
+    private static readonly TimeSpan ReplayLease = TimeSpan.FromMinutes(5);
+
     private readonly IQuarantineStore _store;
     private readonly QuarantineMetrics? _metrics;
 
@@ -68,31 +71,47 @@ public sealed class QuarantineReplayer
                 continue;
             }
 
-            try
+            var leaseUntil = DateTimeOffset.UtcNow + ReplayLease;
+            if (!await _store.TryClaimForReplayAsync(message.MessageId, message.Source, leaseUntil, cancellationToken).ConfigureAwait(false))
             {
-                await target(message.ToEnvelope(), cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-#pragma warning disable CA1031 // A failing target must not abort the whole replay run.
-            catch (Exception)
-#pragma warning restore CA1031
-            {
-                await _store.MarkReplayedAsync(message.MessageId, message.Source, cancellationToken).ConfigureAwait(false);
-                _metrics?.RecordReplayed(message.Fingerprint, false);
-                failed.Add(message.MessageId);
+                // Another replayer holds the message, or it was already delivered and removed.
+                skipped++;
                 continue;
             }
 
-            if (policy.RemoveOnSuccess)
+            try
             {
-                await _store.RemoveAsync(message.MessageId, message.Source, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await target(message.ToEnvelope(), cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+#pragma warning disable CA1031 // A failing target must not abort the whole replay run.
+                catch (Exception)
+#pragma warning restore CA1031
+                {
+                    await _store.MarkReplayedAsync(message.MessageId, message.Source, cancellationToken).ConfigureAwait(false);
+                    _metrics?.RecordReplayed(message.Fingerprint, false);
+                    failed.Add(message.MessageId);
+                    continue;
+                }
+
+                if (policy.RemoveOnSuccess)
+                {
+                    await _store.RemoveAsync(message.MessageId, message.Source, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _store.MarkReplayedAsync(message.MessageId, message.Source, cancellationToken).ConfigureAwait(false);
+                }
             }
-            else
+            finally
             {
-                await _store.MarkReplayedAsync(message.MessageId, message.Source, cancellationToken).ConfigureAwait(false);
+                // Released even on cancellation so the message is not held until the lease expires.
+                await _store.ReleaseReplayClaimAsync(message.MessageId, message.Source, leaseUntil, CancellationToken.None).ConfigureAwait(false);
             }
 
             _metrics?.RecordReplayed(message.Fingerprint, true);

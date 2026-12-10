@@ -154,6 +154,38 @@ public sealed class SqliteQuarantineStore : IQuarantineStore
     }
 
     /// <inheritdoc />
+    public async Task<bool> TryClaimForReplayAsync(string messageId, string source, DateTimeOffset leaseUntil, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            UPDATE quarantined_messages SET replay_lease_until = $until
+            WHERE message_id = $id AND source = $source
+              AND (replay_lease_until IS NULL OR replay_lease_until < $now)
+            """;
+        cmd.Parameters.AddWithValue("$until", leaseUntil.ToUnixTimeMilliseconds());
+        cmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        cmd.Parameters.AddWithValue("$id", messageId);
+        cmd.Parameters.AddWithValue("$source", source);
+        return await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
+    }
+
+    /// <inheritdoc />
+    public async Task ReleaseReplayClaimAsync(string messageId, string source, DateTimeOffset leaseUntil, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            UPDATE quarantined_messages SET replay_lease_until = NULL
+            WHERE message_id = $id AND source = $source AND replay_lease_until = $until
+            """;
+        cmd.Parameters.AddWithValue("$id", messageId);
+        cmd.Parameters.AddWithValue("$source", source);
+        cmd.Parameters.AddWithValue("$until", leaseUntil.ToUnixTimeMilliseconds());
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
     public async Task<int> PurgeAsync(DateTimeOffset lastSeenBefore, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -243,17 +275,51 @@ public sealed class SqliteQuarantineStore : IQuarantineStore
                             first_seen INTEGER NOT NULL,
                             last_seen INTEGER NOT NULL,
                             replay_count INTEGER NOT NULL DEFAULT 0,
+                            replay_lease_until INTEGER NULL,
                             PRIMARY KEY (message_id, source)
                         );
                         CREATE INDEX IF NOT EXISTS ix_quarantine_fingerprint ON quarantined_messages (fingerprint);
                         CREATE INDEX IF NOT EXISTS ix_quarantine_last_seen ON quarantined_messages (last_seen);
                         """;
                     cmd.ExecuteNonQuery();
+                    AddReplayLeaseColumnIfMissing(connection);
                     _initialized = true;
                 }
             }
         }
 
         return connection;
+    }
+
+    /// <summary>
+    /// Adds <c>replay_lease_until</c> to a database created before replay leases existed. The check and the
+    /// <c>ALTER</c> run under <c>BEGIN IMMEDIATE</c> so two processes opening the same file cannot both add it.
+    /// </summary>
+    private static void AddReplayLeaseColumnIfMissing(SqliteConnection connection)
+    {
+        ExecuteSql(connection, "BEGIN IMMEDIATE");
+        try
+        {
+            using var check = connection.CreateCommand();
+            check.CommandText = "SELECT COUNT(*) FROM pragma_table_info('quarantined_messages') WHERE name = 'replay_lease_until'";
+            if ((long)check.ExecuteScalar()! == 0)
+            {
+                ExecuteSql(connection, "ALTER TABLE quarantined_messages ADD COLUMN replay_lease_until INTEGER NULL");
+            }
+
+            ExecuteSql(connection, "COMMIT");
+        }
+        catch
+        {
+            ExecuteSql(connection, "ROLLBACK");
+            throw;
+        }
+    }
+
+    private static void ExecuteSql(SqliteConnection connection, string sql)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.ExecuteNonQuery();
     }
 }

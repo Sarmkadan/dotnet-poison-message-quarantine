@@ -1,3 +1,5 @@
+using Microsoft.Data.Sqlite;
+
 namespace PoisonMessageQuarantine.Tests;
 
 public class SqliteQuarantineStoreTests
@@ -107,5 +109,39 @@ public class SqliteQuarantineStoreTests
         using var db = new TempDatabase();
         await Task.WhenAll(Enumerable.Range(0, 40).Select(i => db.Store.UpsertAsync(Samples.Message($"c{i}"))));
         Assert.Equal(40, (await db.Store.ListAsync(QuarantineFilter.All)).Count);
+    }
+
+    [Fact]
+    public async Task TryClaimForReplay_IsExclusiveUntilReleasedOrExpired()
+    {
+        using var db = new TempDatabase();
+        await db.Store.UpsertAsync(Samples.Message("m1"));
+        var leaseUntil = DateTimeOffset.UtcNow.AddMinutes(5);
+
+        Assert.True(await db.Store.TryClaimForReplayAsync("m1", "orders", leaseUntil));
+        Assert.False(await db.Store.TryClaimForReplayAsync("m1", "orders", leaseUntil.AddMinutes(5)));
+
+        await db.Store.ReleaseReplayClaimAsync("m1", "orders", leaseUntil);
+        Assert.True(await db.Store.TryClaimForReplayAsync("m1", "orders", DateTimeOffset.UtcNow.AddMinutes(-1)));
+        Assert.True(await db.Store.TryClaimForReplayAsync("m1", "orders", leaseUntil));
+        Assert.False(await db.Store.TryClaimForReplayAsync("missing", "orders", leaseUntil));
+    }
+
+    [Fact]
+    public async Task Open_DatabaseWithoutLeaseColumn_AddsColumnAndAllowsClaims()
+    {
+        using var db = new TempDatabase();
+        await db.Store.UpsertAsync(Samples.Message("m1"));
+        using (var raw = new SqliteConnection($"Data Source={db.Path}"))
+        {
+            raw.Open();
+            using var drop = raw.CreateCommand();
+            drop.CommandText = "ALTER TABLE quarantined_messages DROP COLUMN replay_lease_until";
+            drop.ExecuteNonQuery();
+        }
+
+        var reopened = new SqliteQuarantineStore(db.Path);
+
+        Assert.True(await reopened.TryClaimForReplayAsync("m1", "orders", DateTimeOffset.UtcNow.AddMinutes(5)));
     }
 }
