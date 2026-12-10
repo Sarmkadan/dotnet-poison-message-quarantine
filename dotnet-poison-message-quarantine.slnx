@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/dotnet-poison-message-quarantine/PoisonMessageQuarantine.csproj" />
+    <Project Path="src/dotnet-poison-message-quarantine.Cli/PoisonMessageQuarantine.Cli.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/dotnet-poison-message-quarantine.Tests/PoisonMessageQuarantine.Tests.csproj" />
+  </Folder>
+</Solution>
