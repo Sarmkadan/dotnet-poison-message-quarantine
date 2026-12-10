@@ -1,0 +1,276 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+
+namespace PoisonMessageQuarantine.Cli;
+
+/// <summary>Implements the <c>quarantine</c> command-line tool.</summary>
+internal sealed class CliApp(TextWriter stdout, TextWriter stderr, TimeProvider clock)
+{
+    private const string Usage = """
+        usage: quarantine <command> [options]   (--db <path>, default $QUARANTINE_DB or ./quarantine.db)
+
+          list [--messages] [--filter k=v,...] [--limit N]   group failures by fingerprint (or list messages)
+          show <message-id> [--source S]                     print payload, headers and exception chain
+          diff <message-id> --schema <file> [--source S]     compare payload with a JSON schema
+          replay [--filter k=v,...] --out <file.jsonl> [--max N] [--max-replays N] [--keep] [--dry-run]
+          purge --older-than <30m|12h|7d|2w> [--dry-run]
+
+        filter keys: fingerprint, source, type, kind
+        """;
+
+    private static readonly JsonSerializerOptions JsonLines = new() { WriteIndented = false };
+    private static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
+
+    public async Task<int> RunAsync(IReadOnlyList<string> args, CancellationToken cancellationToken = default)
+    {
+        if (args.Count == 0 || args[0] is "-h" or "--help" or "help")
+        {
+            await stdout.WriteLineAsync(Usage).ConfigureAwait(false);
+            return args.Count == 0 ? 1 : 0;
+        }
+
+        try
+        {
+            var parsed = CommandLineArgs.Parse(args);
+            var dbPath = parsed.Get("--db") ?? Environment.GetEnvironmentVariable("QUARANTINE_DB") ?? "quarantine.db";
+            var store = new SqliteQuarantineStore(dbPath);
+            return parsed.Command switch
+            {
+                "list" => await ListAsync(store, parsed, cancellationToken).ConfigureAwait(false),
+                "show" => await ShowAsync(store, parsed, cancellationToken).ConfigureAwait(false),
+                "diff" => await DiffAsync(store, parsed, cancellationToken).ConfigureAwait(false),
+                "replay" => await ReplayAsync(store, parsed, cancellationToken).ConfigureAwait(false),
+                "purge" => await PurgeAsync(store, parsed, cancellationToken).ConfigureAwait(false),
+                _ => throw new CliException($"unknown command '{parsed.Command}'"),
+            };
+        }
+        catch (CliException ex)
+        {
+            await stderr.WriteLineAsync($"error: {ex.Message}").ConfigureAwait(false);
+            return 2;
+        }
+    }
+
+    private async Task<int> ListAsync(SqliteQuarantineStore store, CommandLineArgs args, CancellationToken ct)
+    {
+        var filter = CommandLineArgs.ParseFilter(args.Get("--filter")) with { Limit = args.GetInt("--limit") };
+        if (args.Has("--messages"))
+        {
+            var messages = await store.ListAsync(filter, ct).ConfigureAwait(false);
+            foreach (var m in messages)
+            {
+                await stdout.WriteLineAsync(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{m.MessageId}\t{m.Source}\t{m.Fingerprint}\t{m.Kind}\tattempts={m.Attempts}\tlast={m.LastSeen:u}")).ConfigureAwait(false);
+            }
+
+            await stdout.WriteLineAsync($"{messages.Count} message(s)").ConfigureAwait(false);
+            return 0;
+        }
+
+        var groups = await store.GroupAsync(filter, ct).ConfigureAwait(false);
+        foreach (var g in groups)
+        {
+            await stdout.WriteLineAsync(string.Create(
+                CultureInfo.InvariantCulture,
+                $"{g.Fingerprint}  {g.Count,6}  {g.ExceptionType}: {Truncate(g.SampleMessage, 80)}  (last {g.LastSeen:u})")).ConfigureAwait(false);
+        }
+
+        await stdout.WriteLineAsync($"{groups.Sum(g => g.Count)} message(s) in {groups.Count} fingerprint group(s)").ConfigureAwait(false);
+        return 0;
+    }
+
+    private async Task<int> ShowAsync(SqliteQuarantineStore store, CommandLineArgs args, CancellationToken ct)
+    {
+        var message = await FindAsync(store, args, ct).ConfigureAwait(false);
+        var sb = new StringBuilder();
+        sb.AppendLine(CultureInfo.InvariantCulture, $"id:          {message.MessageId}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"source:      {message.Source}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"fingerprint: {message.Fingerprint}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"kind:        {message.Kind}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"attempts:    {message.Attempts}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"replays:     {message.ReplayCount}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"first seen:  {message.FirstSeen:u}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"last seen:   {message.LastSeen:u}");
+        sb.AppendLine("headers:");
+        foreach (var (key, value) in message.Headers.OrderBy(h => h.Key, StringComparer.Ordinal))
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"  {key}: {value}");
+        }
+
+        sb.AppendLine("exception chain:");
+        var depth = 0;
+        foreach (var ex in message.ExceptionChain)
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"  {new string(' ', depth * 2)}{ex.Type}: {ex.Message}");
+            if (ex.TopFrame.Length > 0)
+            {
+                sb.AppendLine(CultureInfo.InvariantCulture, $"  {new string(' ', depth * 2)}  at {ex.TopFrame}");
+            }
+
+            depth++;
+        }
+
+        sb.AppendLine("payload:");
+        sb.AppendLine(PrettyPayload(message.Payload));
+        await stdout.WriteAsync(sb.ToString()).ConfigureAwait(false);
+        return 0;
+    }
+
+    private async Task<int> DiffAsync(SqliteQuarantineStore store, CommandLineArgs args, CancellationToken ct)
+    {
+        var schemaPath = args.Get("--schema") ?? throw new CliException("diff requires --schema <file>");
+        if (!File.Exists(schemaPath))
+        {
+            throw new CliException($"schema file not found: {schemaPath}");
+        }
+
+        var message = await FindAsync(store, args, ct).ConfigureAwait(false);
+        var schema = await File.ReadAllTextAsync(schemaPath, ct).ConfigureAwait(false);
+        IReadOnlyList<SchemaDifference> diffs;
+        try
+        {
+            diffs = PayloadSchemaDiff.Compare(message.PayloadText, schema);
+        }
+        catch (JsonException ex)
+        {
+            throw new CliException($"schema is not valid JSON: {ex.Message}");
+        }
+
+        if (diffs.Count == 0)
+        {
+            await stdout.WriteLineAsync("payload matches schema").ConfigureAwait(false);
+            return 0;
+        }
+
+        foreach (var d in diffs)
+        {
+            await stdout.WriteLineAsync($"{(d.IsError ? "-" : "+")} {d.Path}  {d.Kind}: {d.Detail}").ConfigureAwait(false);
+        }
+
+        return diffs.Any(d => d.IsError) ? 1 : 0;
+    }
+
+    private async Task<int> ReplayAsync(SqliteQuarantineStore store, CommandLineArgs args, CancellationToken ct)
+    {
+        var dryRun = args.Has("--dry-run");
+        var outPath = args.Get("--out");
+        if (outPath is null && !dryRun)
+        {
+            throw new CliException("replay requires --out <file.jsonl> (or --dry-run)");
+        }
+
+        var policy = new ReplayPolicy
+        {
+            Filter = CommandLineArgs.ParseFilter(args.Get("--filter")),
+            MaxMessages = args.GetInt("--max") ?? int.MaxValue,
+            MaxReplaysPerMessage = args.GetInt("--max-replays") ?? 3,
+            RemoveOnSuccess = !args.Has("--keep"),
+            DryRun = dryRun,
+        };
+
+        StreamWriter? writer = null;
+        try
+        {
+            if (!dryRun)
+            {
+                writer = new StreamWriter(outPath!, append: true, new UTF8Encoding(false));
+            }
+
+            var report = await new QuarantineReplayer(store).ReplayAsync(
+                policy,
+                async (envelope, token) =>
+                {
+                    var line = JsonSerializer.Serialize(
+                        new
+                        {
+                            messageId = envelope.MessageId,
+                            source = envelope.Source,
+                            headers = envelope.Headers,
+                            payloadBase64 = Convert.ToBase64String(envelope.Payload.Span),
+                        },
+                        JsonLines);
+                    await writer!.WriteLineAsync(line.AsMemory(), token).ConfigureAwait(false);
+                },
+                ct).ConfigureAwait(false);
+
+            foreach (var id in report.ReplayedIds)
+            {
+                await stdout.WriteLineAsync($"{(dryRun ? "would replay" : "replayed")} {id}").ConfigureAwait(false);
+            }
+
+            await stdout.WriteLineAsync($"replayed={report.Replayed} failed={report.Failed} skipped={report.Skipped}").ConfigureAwait(false);
+            return report.Failed > 0 ? 1 : 0;
+        }
+        finally
+        {
+            if (writer is not null)
+            {
+                await writer.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task<int> PurgeAsync(SqliteQuarantineStore store, CommandLineArgs args, CancellationToken ct)
+    {
+        var olderThan = args.Get("--older-than") ?? throw new CliException("purge requires --older-than <duration>");
+        var cutoff = clock.GetUtcNow() - CommandLineArgs.ParseDuration(olderThan);
+        if (args.Has("--dry-run"))
+        {
+            var matching = await store.ListAsync(new QuarantineFilter { LastSeenBefore = cutoff }, ct).ConfigureAwait(false);
+            await stdout.WriteLineAsync($"would purge {matching.Count} message(s) last seen before {cutoff:u}").ConfigureAwait(false);
+            return 0;
+        }
+
+        var deleted = await store.PurgeAsync(cutoff, ct).ConfigureAwait(false);
+        await stdout.WriteLineAsync($"purged {deleted} message(s) last seen before {cutoff:u}").ConfigureAwait(false);
+        return 0;
+    }
+
+    private static async Task<QuarantinedMessage> FindAsync(SqliteQuarantineStore store, CommandLineArgs args, CancellationToken ct)
+    {
+        var id = args.Positionals.Count > 0 ? args.Positionals[0] : throw new CliException($"{args.Command} requires a message id");
+        var source = args.Get("--source");
+        if (source is not null)
+        {
+            return await store.GetAsync(id, source, ct).ConfigureAwait(false)
+                ?? throw new CliException($"message '{id}' not found in source '{source}'");
+        }
+
+        var matches = (await store.ListAsync(QuarantineFilter.All, ct).ConfigureAwait(false))
+            .Where(m => m.MessageId == id)
+            .ToList();
+        return matches.Count switch
+        {
+            0 => throw new CliException($"message '{id}' not found"),
+            1 => matches[0],
+            _ => throw new CliException($"message '{id}' exists in several sources ({string.Join(", ", matches.Select(m => m.Source))}); pass --source"),
+        };
+    }
+
+    private static string PrettyPayload(byte[] payload)
+    {
+        string text;
+        try
+        {
+            text = new UTF8Encoding(false, true).GetString(payload);
+        }
+        catch (DecoderFallbackException)
+        {
+            return "  (binary) " + Convert.ToBase64String(payload);
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            return JsonSerializer.Serialize(doc.RootElement, Indented);
+        }
+        catch (JsonException)
+        {
+            return text;
+        }
+    }
+
+    private static string Truncate(string text, int max) => text.Length <= max ? text : string.Concat(text.AsSpan(0, max - 3), "...");
+}
