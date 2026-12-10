@@ -6,6 +6,8 @@ namespace PoisonMessageQuarantine.Tests;
 
 public class QuarantineConsumerTests
 {
+    private static readonly string[] RedeliveryOrder = ["bad#1", "good#1", "bad#2"];
+
     private static MessageEnvelope Envelope(string id, string payload = "{}") =>
         MessageEnvelope.FromText(id, "orders", payload, new Dictionary<string, string> { ["tenant"] = "t1" });
 
@@ -239,5 +241,126 @@ public class QuarantineConsumerTests
         var stored = await db.Store.GetAsync("flaky", "orders");
         Assert.Equal(FailureKind.Poison, stored!.Kind);
         Assert.Equal(3, stored.Attempts);
+    }
+
+    [Fact]
+    public async Task StoreFailure_ReturnsStoreFailedWithHandlerAndStoreExceptions()
+    {
+        using var db = new TempDatabase();
+        var store = new FaultyUpsertStore(db.Store, _ => true);
+        Func<IMessageEnvelope, CancellationToken, Task> handler = (_, _) => throw new FormatException("bad");
+        var wrapped = handler.ConsumeWithQuarantine(new QuarantineOptions(store));
+
+        var result = await wrapped(Envelope("m1", "{not json"), CancellationToken.None);
+
+        Assert.Equal(ConsumeOutcome.StoreFailed, result.Outcome);
+        Assert.Equal(1, result.Attempts);
+        Assert.IsType<FormatException>(result.Exception);
+        Assert.IsType<IOException>(result.StoreException);
+        Assert.Empty(await db.Store.ListAsync(QuarantineFilter.All));
+    }
+
+    [Fact]
+    public async Task StoreFailure_RecordsStoreErrorMetric()
+    {
+        using var db = new TempDatabase();
+        using var metrics = new QuarantineMetrics();
+        var errorTypes = new List<string?>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (inst, l) =>
+        {
+            if (inst.Meter.Name == QuarantineMetrics.MeterName)
+            {
+                l.EnableMeasurementEvents(inst);
+            }
+        };
+        listener.SetMeasurementEventCallback<long>((inst, _, tags, _) =>
+        {
+            if (inst.Name != "quarantine.store.errors")
+            {
+                return;
+            }
+
+            string? source = null, type = null;
+            foreach (var tag in tags)
+            {
+                if (tag.Key == "source")
+                {
+                    source = tag.Value as string;
+                }
+                else if (tag.Key == "exception_type")
+                {
+                    type = tag.Value as string;
+                }
+            }
+
+            if (source == "metrics-store")
+            {
+                lock (errorTypes)
+                {
+                    errorTypes.Add(type);
+                }
+            }
+        });
+        listener.Start();
+
+        var store = new FaultyUpsertStore(db.Store, _ => true);
+        Func<IMessageEnvelope, CancellationToken, Task> handler = (_, _) => throw new FormatException("bad");
+        var wrapped = handler.ConsumeWithQuarantine(new QuarantineOptions(store) { Metrics = metrics });
+
+        await wrapped(MessageEnvelope.FromText("m1", "metrics-store", "{}"), CancellationToken.None);
+
+        Assert.Equal(new List<string?> { nameof(IOException) }, errorTypes);
+    }
+
+    [Fact]
+    public async Task ChannelAdapter_StoreFailure_RequeuesAndKeepsReading()
+    {
+        using var db = new TempDatabase();
+        var input = Channel.CreateUnbounded<IMessageEnvelope>();
+        var retries = Channel.CreateUnbounded<IMessageEnvelope>();
+        var store = new FaultyUpsertStore(db.Store, m => m.MessageId == "bad");
+        Func<IMessageEnvelope, CancellationToken, Task> handler = (env, _) =>
+            env.MessageId == "bad" ? throw new FormatException("bad") : Task.CompletedTask;
+        var wrapped = handler.ConsumeWithQuarantine(new QuarantineOptions(store));
+        await input.Writer.WriteAsync(Envelope("ok1"));
+        await input.Writer.WriteAsync(Envelope("bad"));
+        await input.Writer.WriteAsync(Envelope("ok2"));
+        input.Writer.Complete();
+
+        var stats = await ChannelQuarantineConsumer.RunAsync(input.Reader, wrapped, retries.Writer);
+
+        Assert.Equal(new ConsumerStats(2, 0, 0, 1), stats);
+        Assert.True(retries.Reader.TryRead(out var requeued));
+        Assert.Equal("bad", requeued.MessageId);
+        Assert.Equal(2, requeued.DeliveryAttempt);
+        Assert.Null(await db.Store.GetAsync("bad", "orders"));
+    }
+
+    [Fact]
+    public async Task InMemoryBroker_StoreFailure_KeepsMessageInQueueAndRedelivers()
+    {
+        using var db = new TempDatabase();
+        var broker = new InMemoryBroker();
+        var upserts = 0;
+        var store = new FaultyUpsertStore(db.Store, m => m.MessageId == "bad" && upserts++ == 0);
+        var seen = new List<string>();
+        Func<IMessageEnvelope, CancellationToken, Task> handler = (env, _) =>
+        {
+            seen.Add($"{env.MessageId}#{env.DeliveryAttempt}");
+            return env.MessageId == "bad" ? throw new FormatException("bad") : Task.CompletedTask;
+        };
+        var wrapped = handler.ConsumeWithQuarantine(new QuarantineOptions(store) { RetryInProcess = false });
+        broker.Publish("orders", Envelope("bad"));
+        broker.Publish("orders", Envelope("good"));
+
+        var stats = await broker.DrainAsync("orders", wrapped);
+
+        Assert.Equal(new ConsumerStats(1, 0, 1, 1), stats);
+        Assert.Equal(RedeliveryOrder, seen);
+        Assert.Equal(0, broker.Count("orders"));
+        Assert.Equal(0, broker.InFlightCount);
+        var stored = await db.Store.GetAsync("bad", "orders");
+        Assert.Equal(2, stored!.Attempts);
     }
 }

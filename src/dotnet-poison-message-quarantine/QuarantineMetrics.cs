@@ -18,6 +18,7 @@ public sealed class QuarantineMetrics : IDisposable
     private readonly Counter<long> _processed;
     private readonly Counter<long> _quarantined;
     private readonly Counter<long> _replayed;
+    private readonly Counter<long> _storeErrors;
 
     /// <summary>Creates metrics using an <see cref="IMeterFactory"/> when available.</summary>
     public QuarantineMetrics(IMeterFactory? meterFactory = null)
@@ -35,6 +36,7 @@ public sealed class QuarantineMetrics : IDisposable
         _processed = _meter.CreateCounter<long>("quarantine.messages.processed", "{message}", "Messages handled, tagged by source and outcome.");
         _quarantined = _meter.CreateCounter<long>("quarantine.messages.quarantined", "{message}", "Messages moved to quarantine, tagged by fingerprint, source and kind.");
         _replayed = _meter.CreateCounter<long>("quarantine.messages.replayed", "{message}", "Messages replayed out of quarantine, tagged by fingerprint and result.");
+        _storeErrors = _meter.CreateCounter<long>("quarantine.store.errors", "{error}", "Quarantine store writes that failed, tagged by source and exception type.");
     }
 
     internal void RecordProcessed(string source, ConsumeOutcome outcome)
@@ -45,6 +47,11 @@ public sealed class QuarantineMetrics : IDisposable
     internal void RecordQuarantined(string source, string fingerprint, FailureKind kind)
     {
         _quarantined.Add(1, new TagList { { "source", source }, { "fingerprint", fingerprint }, { "kind", kind.ToString().ToLowerInvariant() } });
+    }
+
+    internal void RecordStoreError(string source, Exception exception)
+    {
+        _storeErrors.Add(1, new TagList { { "source", source }, { "exception_type", exception.GetType().Name } });
     }
 
     internal void RecordReplayed(string fingerprint, bool success)

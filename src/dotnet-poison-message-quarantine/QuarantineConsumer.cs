@@ -11,10 +11,19 @@ public enum ConsumeOutcome
 
     /// <summary>The message was written to the quarantine store and should be acknowledged.</summary>
     Quarantined,
+
+    /// <summary>
+    /// The handler failed permanently but the quarantine store rejected the write. The message is not stored and
+    /// the transport should redeliver it, the same as <see cref="Retry"/>.
+    /// </summary>
+    StoreFailed,
 }
 
-/// <summary>Details of a decorated handler invocation.</summary>
-public sealed record ConsumeResult(ConsumeOutcome Outcome, int Attempts, FailureKind? Kind = null, string? Fingerprint = null, Exception? Exception = null);
+/// <summary>
+/// Details of a decorated handler invocation. <see cref="Exception"/> is the handler failure, if any;
+/// <see cref="StoreException"/> is set only when the outcome is <see cref="ConsumeOutcome.StoreFailed"/>.
+/// </summary>
+public sealed record ConsumeResult(ConsumeOutcome Outcome, int Attempts, FailureKind? Kind = null, string? Fingerprint = null, Exception? Exception = null, Exception? StoreException = null);
 
 /// <summary>Options for <see cref="QuarantineConsumer.ConsumeWithQuarantine"/>.</summary>
 public sealed class QuarantineOptions
@@ -127,7 +136,23 @@ public static class QuarantineConsumer
                 FirstSeen = firstFailure.Value,
                 LastSeen = options.TimeProvider.GetUtcNow(),
             };
-            await options.Store.UpsertAsync(message, ct).ConfigureAwait(false);
+            try
+            {
+                await options.Store.UpsertAsync(message, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+#pragma warning disable CA1031 // A failing store must not stop the transport loop; the message is handed back for redelivery.
+            catch (Exception storeFailure)
+#pragma warning restore CA1031
+            {
+                options.Metrics?.RecordStoreError(envelope.Source, storeFailure);
+                options.Metrics?.RecordProcessed(envelope.Source, ConsumeOutcome.StoreFailed);
+                return new ConsumeResult(ConsumeOutcome.StoreFailed, attempt, kind, fingerprint, failure, storeFailure);
+            }
+
             options.Metrics?.RecordQuarantined(envelope.Source, fingerprint, kind);
             options.Metrics?.RecordProcessed(envelope.Source, ConsumeOutcome.Quarantined);
             return new ConsumeResult(ConsumeOutcome.Quarantined, attempt, kind, fingerprint, failure);

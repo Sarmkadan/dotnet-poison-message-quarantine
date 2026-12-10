@@ -56,8 +56,9 @@ public sealed class InMemoryBroker
     }
 
     /// <summary>
-    /// Drains a queue through a decorated handler: success and quarantine acknowledge, retry nacks
-    /// (redelivering with a higher attempt). Stops when the queue is empty.
+    /// Drains a queue through a decorated handler: success and quarantine acknowledge, retry and store-failure
+    /// nack (redelivering with a higher attempt). Stops when the queue is empty, so a store that keeps failing
+    /// will keep the message cycling and the drain will not end.
     /// </summary>
     public async Task<ConsumerStats> DrainAsync(
         string queue,
@@ -65,7 +66,7 @@ public sealed class InMemoryBroker
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(handler);
-        int ok = 0, retried = 0, quarantined = 0;
+        int ok = 0, retried = 0, quarantined = 0, storeFailed = 0;
         while (TryReceive(queue, out var envelope))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -74,6 +75,10 @@ public sealed class InMemoryBroker
             {
                 case ConsumeOutcome.Retry:
                     retried++;
+                    Nack(queue, envelope!.MessageId);
+                    break;
+                case ConsumeOutcome.StoreFailed:
+                    storeFailed++;
                     Nack(queue, envelope!.MessageId);
                     break;
                 case ConsumeOutcome.Quarantined:
@@ -87,7 +92,7 @@ public sealed class InMemoryBroker
             }
         }
 
-        return new ConsumerStats(ok, retried, quarantined);
+        return new ConsumerStats(ok, retried, quarantined, storeFailed);
     }
 
     private ConcurrentQueue<MessageEnvelope> GetQueue(string queue) => _queues.GetOrAdd(queue, _ => new ConcurrentQueue<MessageEnvelope>());
