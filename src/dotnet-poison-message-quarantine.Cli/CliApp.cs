@@ -238,9 +238,8 @@ internal sealed class CliApp(TextWriter stdout, TextWriter stderr, TimeProvider 
                 ?? throw new CliException($"message '{id}' not found in source '{source}'");
         }
 
-        var matches = (await store.ListAsync(QuarantineFilter.All, ct).ConfigureAwait(false))
-            .Where(m => m.MessageId == id)
-            .ToList();
+        // Two rows are enough to tell "not found", "unique" and "ambiguous" apart without loading every match.
+        var matches = await store.ListAsync(new QuarantineFilter { MessageId = id, Limit = 2 }, ct).ConfigureAwait(false);
         return matches.Count switch
         {
             0 => throw new CliException($"message '{id}' not found"),

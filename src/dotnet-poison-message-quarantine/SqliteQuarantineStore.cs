@@ -210,6 +210,12 @@ public sealed class SqliteQuarantineStore : IQuarantineStore
             cmd.Parameters.AddWithValue("$f_source", filter.Source);
         }
 
+        if (filter.MessageId is not null)
+        {
+            clauses.Add("message_id = $f_message_id");
+            cmd.Parameters.AddWithValue("$f_message_id", filter.MessageId);
+        }
+
         if (filter.ExceptionType is not null)
         {
             clauses.Add("instr(exception_type, $f_type) > 0");
@@ -279,6 +285,7 @@ public sealed class SqliteQuarantineStore : IQuarantineStore
                             PRIMARY KEY (message_id, source)
                         );
                         CREATE INDEX IF NOT EXISTS ix_quarantine_fingerprint ON quarantined_messages (fingerprint);
+                        CREATE INDEX IF NOT EXISTS ix_quarantine_message_id ON quarantined_messages (message_id);
                         CREATE INDEX IF NOT EXISTS ix_quarantine_last_seen ON quarantined_messages (last_seen);
                         """;
                     cmd.ExecuteNonQuery();

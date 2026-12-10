@@ -9,6 +9,9 @@ public sealed record QuarantineFilter
     /// <summary>Gets an exact source to match.</summary>
     public string? Source { get; init; }
 
+    /// <summary>Gets an exact message id to match, across all sources.</summary>
+    public string? MessageId { get; init; }
+
     /// <summary>Gets a substring that must appear in the outermost exception type.</summary>
     public string? ExceptionType { get; init; }
 

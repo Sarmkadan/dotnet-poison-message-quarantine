@@ -55,6 +55,51 @@ public class CliTests
     }
 
     [Fact]
+    public async Task Show_WithoutSource_FindsByIdInLargeStore()
+    {
+        using var db = new TempDatabase();
+        await db.Store.UpsertAsync(Samples.Message("seed"));
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={db.Path}"))
+        {
+            await connection.OpenAsync();
+            await using var transaction = (Microsoft.Data.Sqlite.SqliteTransaction)await connection.BeginTransactionAsync();
+            await using var insert = connection.CreateCommand();
+            insert.Transaction = transaction;
+            insert.CommandText = """
+                INSERT INTO quarantined_messages (message_id, source, payload, headers, exception_chain, fingerprint, exception_type, kind, attempts, first_seen, last_seen, replay_count)
+                VALUES ($id, 'bulk', X'7B7D', '{}', '[]', 'fp-bulk', 'System.FormatException', 'Permanent', 1, 0, 0, 0)
+                """;
+            var id = insert.CreateParameter();
+            id.ParameterName = "$id";
+            insert.Parameters.Add(id);
+            for (var i = 0; i < 3000; i++)
+            {
+                id.Value = $"bulk-{i}";
+                await insert.ExecuteNonQueryAsync();
+            }
+
+            await transaction.CommitAsync();
+        }
+
+        await db.Store.UpsertAsync(Samples.Message("dup", source: "a"));
+        await db.Store.UpsertAsync(Samples.Message("dup", source: "b"));
+        await db.Store.UpsertAsync(Samples.Message("target", source: "orders", payload: """{"id":7}"""));
+
+        var (ambiguousCode, _, ambiguousErr) = await Run(db, "show", "dup");
+        var (code, output, _) = await Run(db, "show", "target");
+        var (missingCode, _, missingErr) = await Run(db, "show", "nope");
+
+        Assert.Equal(2, ambiguousCode);
+        Assert.Contains("several sources", ambiguousErr, StringComparison.Ordinal);
+        Assert.Contains("--source", ambiguousErr, StringComparison.Ordinal);
+        Assert.Equal(0, code);
+        Assert.Contains("id:          target", output, StringComparison.Ordinal);
+        Assert.Contains("\"id\": 7", output, StringComparison.Ordinal);
+        Assert.Equal(2, missingCode);
+        Assert.Contains("not found", missingErr, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Diff_ReportsErrorsWithExitCodeOne()
     {
         using var db = new TempDatabase();
