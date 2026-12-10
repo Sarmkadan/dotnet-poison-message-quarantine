@@ -3,14 +3,21 @@ namespace PoisonMessageQuarantine;
 /// <summary>One entry of a captured exception chain.</summary>
 public sealed record ExceptionInfo(string Type, string Message, string TopFrame, string? StackTrace)
 {
-    /// <summary>Captures the full chain of an exception, outermost first.</summary>
-    public static IReadOnlyList<ExceptionInfo> Capture(Exception exception)
+    /// <summary>Captures the full chain of an exception, outermost first, using <see cref="FingerprintOptions.Default"/>.</summary>
+    public static IReadOnlyList<ExceptionInfo> Capture(Exception exception) => Capture(exception, FingerprintOptions.Default);
+
+    /// <summary>
+    /// Captures the full chain of an exception, outermost first. <see cref="ExceptionInfo.TopFrame"/> holds the frames
+    /// selected by <paramref name="options"/>, so pass the same options used for <see cref="ExceptionFingerprint.Compute(Exception, FingerprintOptions)"/>.
+    /// </summary>
+    public static IReadOnlyList<ExceptionInfo> Capture(Exception exception, FingerprintOptions options)
     {
+        ArgumentNullException.ThrowIfNull(options);
         return ExceptionFingerprint.Flatten(exception)
             .Select(ex => new ExceptionInfo(
                 ex.GetType().FullName ?? ex.GetType().Name,
                 ex.Message,
-                ExceptionFingerprint.TopFrame(ex),
+                ExceptionFingerprint.TopFrame(ex, options),
                 ex.StackTrace))
             .ToList();
     }

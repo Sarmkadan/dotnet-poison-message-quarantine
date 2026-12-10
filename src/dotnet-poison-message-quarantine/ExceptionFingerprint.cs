@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -51,15 +52,22 @@ public static partial class ExceptionFingerprint
         return result.Trim();
     }
 
-    /// <summary>Computes a 16-character hexadecimal fingerprint.</summary>
-    public static string Compute(Exception exception)
+    /// <summary>Computes a 16-character hexadecimal fingerprint using <see cref="FingerprintOptions.Default"/>.</summary>
+    public static string Compute(Exception exception) => Compute(exception, FingerprintOptions.Default);
+
+    /// <summary>
+    /// Computes a 16-character hexadecimal fingerprint, taking the frames for each exception in the chain
+    /// as selected by <paramref name="options"/>. Fingerprints are only comparable when computed with the same options.
+    /// </summary>
+    public static string Compute(Exception exception, FingerprintOptions options)
     {
+        ArgumentNullException.ThrowIfNull(options);
         var sb = new StringBuilder();
         foreach (var ex in Flatten(exception))
         {
             sb.Append(ex.GetType().FullName).Append('|');
             sb.Append(NormalizeMessage(ex.Message)).Append('|');
-            sb.Append(TopFrame(ex)).Append('\n');
+            sb.Append(TopFrame(ex, options)).Append('\n');
         }
 
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
@@ -82,13 +90,82 @@ public static partial class ExceptionFingerprint
         return Convert.ToHexStringLower(hash, 0, 8);
     }
 
-    internal static string TopFrame(Exception exception)
+    internal static string TopFrame(Exception exception) => TopFrame(exception, FingerprintOptions.Default);
+
+    /// <summary>
+    /// Formats the frames that identify where <paramref name="exception"/> was thrown: starting at the first frame
+    /// outside the System.* and Microsoft.* namespaces, up to <see cref="FingerprintOptions.FrameDepth"/> frames.
+    /// If every frame is framework code, the innermost frame is used so the failure still has a location.
+    /// </summary>
+    internal static string TopFrame(Exception exception, FingerprintOptions options)
     {
-        var trace = new System.Diagnostics.StackTrace(exception, false);
-        var frame = trace.FrameCount > 0 ? trace.GetFrame(0) : null;
-        var method = frame?.GetMethod();
-        return method is null ? string.Empty : $"{method.DeclaringType?.FullName}.{method.Name}";
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.FrameDepth, 1);
+
+        var frames = new System.Diagnostics.StackTrace(exception, false).GetFrames() ?? [];
+        var methods = frames.Select(frame => frame.GetMethod()).OfType<MethodBase>().ToList();
+        if (methods.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var start = methods.FindIndex(method => !IsFrameworkMethod(method));
+        if (start < 0)
+        {
+            start = 0;
+        }
+
+        return string.Join(" -> ", methods.Skip(start).Take(options.FrameDepth).Select(FormatMethod));
     }
+
+    private static bool IsFrameworkMethod(MethodBase method)
+    {
+        var ns = method.DeclaringType?.Namespace;
+        return ns is not null && (IsWithin(ns, "System") || IsWithin(ns, "Microsoft"));
+    }
+
+    private static bool IsWithin(string ns, string root) =>
+        ns == root || ns.StartsWith(root + ".", StringComparison.Ordinal);
+
+    private static string FormatMethod(MethodBase method)
+    {
+        var name = UserMethodName(method);
+        var type = method.DeclaringType;
+
+        // Walk out of compiler-generated nesting (display classes, state machines) to the user's type.
+        while (type?.DeclaringType is not null && type.Name.Contains('<', StringComparison.Ordinal))
+        {
+            type = type.DeclaringType;
+        }
+
+        return type is null ? name : $"{type.FullName}.{name}";
+    }
+
+    /// <summary>
+    /// Maps compiler-generated names back to the user method: <c>&lt;Handle&gt;d__3.MoveNext</c> becomes
+    /// <c>Handle</c>, and lambdas or local functions such as <c>&lt;Handle&gt;b__0_0</c> become <c>Handle</c>.
+    /// </summary>
+    private static string UserMethodName(MethodBase method)
+    {
+        var name = method.Name;
+        if (name == "MoveNext" && method.DeclaringType?.Name is { } typeName)
+        {
+            var stateMachine = StateMachineTypeRegex().Match(typeName);
+            if (stateMachine.Success)
+            {
+                name = stateMachine.Groups["name"].Value;
+            }
+        }
+
+        var generated = CompilerNameRegex().Match(name);
+        return generated.Success ? generated.Groups["name"].Value : name;
+    }
+
+    [GeneratedRegex(@"^<(?<name>.+)>d(__\d+)?$")]
+    private static partial Regex StateMachineTypeRegex();
+
+    [GeneratedRegex(@"^<(?<name>[^>]+)>")]
+    private static partial Regex CompilerNameRegex();
 
     [GeneratedRegex(@"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")]
     private static partial Regex GuidRegex();

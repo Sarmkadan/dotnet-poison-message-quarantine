@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Runtime.CompilerServices;
+
 namespace PoisonMessageQuarantine.Tests;
 
 public class ExceptionFingerprintTests
@@ -61,5 +64,94 @@ public class ExceptionFingerprintTests
         var ex = new InvalidOperationException("a", new ArgumentException("b", new FormatException("c")));
         var types = ExceptionFingerprint.Flatten(ex).Select(e => e.GetType()).ToArray();
         Assert.Equal([typeof(InvalidOperationException), typeof(ArgumentException), typeof(FormatException)], types);
+    }
+
+    private static readonly string UserTypeName = typeof(ExceptionFingerprintTests).FullName!;
+
+    private static async Task<Exception> ThrowFromAsyncLambdaAsync(string id)
+    {
+        Func<string, Task> handler = async key =>
+        {
+            await Task.Yield();
+            throw new KeyNotFoundException($"Order {key} not found");
+        };
+
+        try
+        {
+            await handler(id);
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return ex;
+        }
+
+        throw new InvalidOperationException("handler did not throw");
+    }
+
+    private static FormatException ParseUserInput(string text)
+    {
+        try
+        {
+            _ = int.Parse(text, CultureInfo.InvariantCulture);
+        }
+        catch (FormatException ex)
+        {
+            return ex;
+        }
+
+        throw new InvalidOperationException("parse succeeded");
+    }
+
+    [Fact]
+    public async Task Compute_ThrowFromAsyncLambda_IsStableAndPointsToUserMethod()
+    {
+        var a = await ThrowFromAsyncLambdaAsync("1234");
+        var b = await ThrowFromAsyncLambdaAsync("98");
+
+        Assert.Equal(ExceptionFingerprint.Compute(a), ExceptionFingerprint.Compute(b));
+        Assert.Equal($"{UserTypeName}.{nameof(ThrowFromAsyncLambdaAsync)}", ExceptionInfo.Capture(a)[0].TopFrame);
+    }
+
+    [Fact]
+    public void Compute_ThrowInsideFrameworkCall_IsStableAndSkipsFrameworkFrames()
+    {
+        var a = ParseUserInput("abc");
+        var b = ParseUserInput("xyz");
+
+        Assert.Equal(ExceptionFingerprint.Compute(a), ExceptionFingerprint.Compute(b));
+        Assert.Equal($"{UserTypeName}.{nameof(ParseUserInput)}", ExceptionInfo.Capture(a)[0].TopFrame);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ParseOrThrow(string text) => _ = int.Parse(text, CultureInfo.InvariantCulture);
+
+    private static FormatException ParseOneLevelDeeper(string text)
+    {
+        try
+        {
+            ParseOrThrow(text);
+        }
+        catch (FormatException ex)
+        {
+            return ex;
+        }
+
+        throw new InvalidOperationException("parse succeeded");
+    }
+
+    [Fact]
+    public void Compute_FrameDepth_IncludesFramesFromFirstUserFrame()
+    {
+        var ex = ParseOneLevelDeeper("abc");
+        var frames = ExceptionInfo.Capture(ex, new FingerprintOptions { FrameDepth = 2 })[0].TopFrame.Split(" -> ");
+
+        Assert.Equal([$"{UserTypeName}.{nameof(ParseOrThrow)}", $"{UserTypeName}.{nameof(ParseOneLevelDeeper)}"], frames);
+    }
+
+    [Fact]
+    public void Compute_FrameDepthBelowOne_Throws()
+    {
+        var ex = ParseUserInput("abc");
+        Assert.Throws<ArgumentOutOfRangeException>(() => ExceptionFingerprint.Compute(ex, new FingerprintOptions { FrameDepth = 0 }));
     }
 }
