@@ -70,6 +70,73 @@ public class ReplayAndSchemaTests
     }
 
     [Fact]
+    public async Task Replay_IntoDecoratedHandlerThatFailsAgain_KeepsMessage()
+    {
+        using var db = new TempDatabase();
+        var clock = new ManualClock(Samples.T0);
+        var consume = ((Func<IMessageEnvelope, CancellationToken, Task>)((_, _) => throw new FormatException("bad")))
+            .ConsumeWithQuarantine(new QuarantineOptions(db.Store) { TimeProvider = clock });
+        await consume(MessageEnvelope.FromText("m1", "orders", "{}"), CancellationToken.None);
+        clock.Now = clock.Now.AddMinutes(1);
+
+        var report = await new QuarantineReplayer(db.Store).ReplayAsync(
+            new ReplayPolicy(),
+            async (env, ct) => await consume(env, ct));
+
+        Assert.Equal(0, report.Replayed);
+        Assert.Equal(1, report.Failed);
+        var kept = await db.Store.GetAsync("m1", "orders");
+        Assert.NotNull(kept);
+        Assert.Equal(1, kept.ReplayCount);
+    }
+
+    [Fact]
+    public async Task Replay_IntoDecoratedHandlerThatNowSucceeds_RemovesMessage()
+    {
+        using var db = new TempDatabase();
+        var clock = new ManualClock(Samples.T0);
+        var failing = true;
+        var consume = ((Func<IMessageEnvelope, CancellationToken, Task>)((_, _) =>
+            failing ? throw new FormatException("bad") : Task.CompletedTask))
+            .ConsumeWithQuarantine(new QuarantineOptions(db.Store) { TimeProvider = clock });
+        await consume(MessageEnvelope.FromText("m1", "orders", "{}"), CancellationToken.None);
+        clock.Now = clock.Now.AddMinutes(1);
+        failing = false;
+
+        var report = await new QuarantineReplayer(db.Store).ReplayAsync(
+            new ReplayPolicy(),
+            async (env, ct) => await consume(env, ct));
+
+        Assert.Equal(1, report.Replayed);
+        Assert.Equal(0, report.Failed);
+        Assert.Null(await db.Store.GetAsync("m1", "orders"));
+    }
+
+    [Fact]
+    public async Task Replay_CancelledDuringDelivery_StillRemovesDeliveredMessage()
+    {
+        using var db = new TempDatabase();
+        await db.Store.UpsertAsync(Samples.Message("m1"));
+        await db.Store.UpsertAsync(Samples.Message("m2", lastSeen: Samples.T0.AddMinutes(1)));
+        using var cancellation = new CancellationTokenSource();
+        var calls = 0;
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => new QuarantineReplayer(db.Store).ReplayAsync(
+            new ReplayPolicy(),
+            (_, _) =>
+            {
+                calls++;
+                cancellation.Cancel();
+                return Task.CompletedTask;
+            },
+            cancellation.Token));
+
+        Assert.Equal(1, calls);
+        Assert.Null(await db.Store.GetAsync("m1", "orders"));
+        Assert.Equal(0, (await db.Store.GetAsync("m2", "orders"))!.ReplayCount);
+    }
+
+    [Fact]
     public async Task Replay_ConcurrentRuns_DeliverEachMessageExactlyOnce()
     {
         using var db = new TempDatabase();

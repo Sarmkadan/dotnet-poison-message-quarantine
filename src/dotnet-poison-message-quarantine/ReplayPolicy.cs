@@ -38,7 +38,13 @@ public sealed class QuarantineReplayer
         _metrics = metrics;
     }
 
-    /// <summary>Replays matching messages into <paramref name="target"/>.</summary>
+    /// <summary>
+    /// Replays matching messages into <paramref name="target"/>. A target may be a decorated consumer from
+    /// <see cref="QuarantineConsumer.ConsumeWithQuarantine"/>, which reports a failure by writing the message back
+    /// into quarantine instead of throwing; such a message is detected by a changed <see cref="QuarantinedMessage.LastSeen"/>
+    /// or <see cref="QuarantinedMessage.Attempts"/> and is kept and counted as failed. Cancellation is honoured between
+    /// messages only; bookkeeping for a delivered message always completes, even if the token is cancelled meanwhile.
+    /// </summary>
     public async Task<ReplayReport> ReplayAsync(
         ReplayPolicy policy,
         Func<IMessageEnvelope, CancellationToken, Task> target,
@@ -53,6 +59,7 @@ public sealed class QuarantineReplayer
 
         foreach (var message in candidates.OrderBy(m => m.FirstSeen))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (replayed.Count + failed.Count >= policy.MaxMessages)
             {
                 skipped++;
@@ -93,19 +100,29 @@ public sealed class QuarantineReplayer
                 catch (Exception)
 #pragma warning restore CA1031
                 {
-                    await _store.MarkReplayedAsync(message.MessageId, message.Source, cancellationToken).ConfigureAwait(false);
+                    await _store.MarkReplayedAsync(message.MessageId, message.Source, CancellationToken.None).ConfigureAwait(false);
                     _metrics?.RecordReplayed(message.Fingerprint, false);
                     failed.Add(message.MessageId);
                     continue;
                 }
 
-                if (policy.RemoveOnSuccess)
+                // The target returned normally, which a decorated consumer does even when it re-quarantined the message.
+                var current = await _store.GetAsync(message.MessageId, message.Source, CancellationToken.None).ConfigureAwait(false);
+                if (current is not null && (current.LastSeen != message.LastSeen || current.Attempts != message.Attempts))
                 {
-                    await _store.RemoveAsync(message.MessageId, message.Source, cancellationToken).ConfigureAwait(false);
+                    await _store.MarkReplayedAsync(message.MessageId, message.Source, CancellationToken.None).ConfigureAwait(false);
+                    _metrics?.RecordReplayed(message.Fingerprint, false);
+                    failed.Add(message.MessageId);
+                    continue;
                 }
-                else
+
+                if (current is not null && policy.RemoveOnSuccess)
                 {
-                    await _store.MarkReplayedAsync(message.MessageId, message.Source, cancellationToken).ConfigureAwait(false);
+                    await _store.RemoveAsync(message.MessageId, message.Source, CancellationToken.None).ConfigureAwait(false);
+                }
+                else if (current is not null)
+                {
+                    await _store.MarkReplayedAsync(message.MessageId, message.Source, CancellationToken.None).ConfigureAwait(false);
                 }
             }
             finally
