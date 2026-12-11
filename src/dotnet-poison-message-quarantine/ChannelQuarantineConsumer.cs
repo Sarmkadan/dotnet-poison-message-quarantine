@@ -14,7 +14,9 @@ public static class ChannelQuarantineConsumer
     /// Reads until the channel completes or cancellation is requested. Messages with outcome
     /// <see cref="ConsumeOutcome.Retry"/> or <see cref="ConsumeOutcome.StoreFailed"/> are written to
     /// <paramref name="retryWriter"/> with an incremented delivery attempt when one is supplied; otherwise they are
-    /// counted and dropped. A store failure never stops the loop; the remaining messages are still read.
+    /// counted and dropped. If a bounded <paramref name="retryWriter"/> is full, the message is dropped instead of awaited
+    /// (still counted as retried). A completed writer throws <see cref="ChannelClosedException"/>. A store failure never
+    /// stops the loop; the remaining messages are still read.
     /// </summary>
     public static async Task<ConsumerStats> RunAsync(
         ChannelReader<IMessageEnvelope> reader,
@@ -55,7 +57,23 @@ public static class ChannelQuarantineConsumer
         if (retryWriter is not null)
         {
             var next = new MessageEnvelope(envelope.MessageId, envelope.Source, envelope.Payload, envelope.Headers, attempts + 1);
-            await retryWriter.WriteAsync(next, cancellationToken).ConfigureAwait(false);
+            // A full bounded retry channel is shared with this single reader, so waiting for space would never complete.
+            // The write is attempted, and if it is still pending (channel full) it is cancelled and the message is dropped.
+            // A completed writer throws ChannelClosedException synchronously and is surfaced to the caller.
+            using var probe = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var write = retryWriter.WriteAsync(next, probe.Token);
+            if (!write.IsCompleted)
+            {
+                probe.Cancel();
+            }
+
+            try
+            {
+                await write.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (probe.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+            }
         }
     }
 }
