@@ -44,14 +44,16 @@ public sealed class InMemoryBroker
     public bool Ack(string queue, string messageId) => _inFlight.TryRemove((queue, messageId), out _);
 
     /// <summary>Returns an in-flight message to its queue with the delivery attempt incremented.</summary>
-    public bool Nack(string queue, string messageId)
+    public bool Nack(string queue, string messageId) => Requeue(queue, messageId, incrementAttempt: true);
+
+    private bool Requeue(string queue, string messageId, bool incrementAttempt)
     {
         if (!_inFlight.TryRemove((queue, messageId), out var message))
         {
             return false;
         }
 
-        GetQueue(queue).Enqueue(message with { DeliveryAttempt = message.DeliveryAttempt + 1 });
+        GetQueue(queue).Enqueue(incrementAttempt ? message with { DeliveryAttempt = message.DeliveryAttempt + 1 } : message);
         return true;
     }
 
@@ -67,10 +69,30 @@ public sealed class InMemoryBroker
     {
         ArgumentNullException.ThrowIfNull(handler);
         int ok = 0, retried = 0, quarantined = 0, storeFailed = 0;
-        while (TryReceive(queue, out var envelope))
+        while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var result = await handler(envelope!, cancellationToken).ConfigureAwait(false);
+            if (!TryReceive(queue, out var envelope))
+            {
+                break;
+            }
+
+            ConsumeResult result;
+            try
+            {
+                result = await handler(envelope!, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                Requeue(queue, envelope!.MessageId, incrementAttempt: false);
+                throw;
+            }
+            catch
+            {
+                Requeue(queue, envelope!.MessageId, incrementAttempt: true);
+                throw;
+            }
+
             switch (result.Outcome)
             {
                 case ConsumeOutcome.Retry:
