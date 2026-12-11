@@ -121,24 +121,43 @@ internal sealed class CommandLineArgs
             : throw new CliException($"{name} must be a positive integer");
     }
 
-    /// <summary>Parses durations like <c>30m</c>, <c>12h</c>, <c>7d</c>, <c>2w</c>.</summary>
+    /// <summary>Largest accepted duration (100 years), so subtracting it from the current time cannot underflow.</summary>
+    private static readonly TimeSpan MaxDuration = TimeSpan.FromDays(36500);
+
+    /// <summary>
+    /// Parses durations like <c>45s</c>, <c>30m</c>, <c>12h</c>, <c>7d</c>, <c>2w</c>. The number is a plain decimal
+    /// (no sign, exponent or whitespace), the unit is case-insensitive, and the result is at most 36500 days.
+    /// </summary>
+    /// <exception cref="CliException">The text is not a finite non-negative number with a known unit, or exceeds 36500 days.</exception>
     public static TimeSpan ParseDuration(string text)
     {
-        if (text.Length >= 2
-            && double.TryParse(text[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var amount)
-            && amount >= 0)
+        var invalid = new CliException($"invalid duration '{text}' (use e.g. 45s, 30m, 12h, 7d, 2w)");
+        if (text.Length < 2
+            || !double.TryParse(text[..^1], NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var amount)
+            || !double.IsFinite(amount))
         {
-            switch (char.ToLowerInvariant(text[^1]))
-            {
-                case 's': return TimeSpan.FromSeconds(amount);
-                case 'm': return TimeSpan.FromMinutes(amount);
-                case 'h': return TimeSpan.FromHours(amount);
-                case 'd': return TimeSpan.FromDays(amount);
-                case 'w': return TimeSpan.FromDays(amount * 7);
-            }
+            throw invalid;
         }
 
-        throw new CliException($"invalid duration '{text}' (use e.g. 30m, 12h, 7d, 2w)");
+        TimeSpan span;
+        try
+        {
+            span = char.ToLowerInvariant(text[^1]) switch
+            {
+                's' => TimeSpan.FromSeconds(amount),
+                'm' => TimeSpan.FromMinutes(amount),
+                'h' => TimeSpan.FromHours(amount),
+                'd' => TimeSpan.FromDays(amount),
+                'w' => TimeSpan.FromDays(amount * 7),
+                _ => throw invalid,
+            };
+        }
+        catch (OverflowException)
+        {
+            throw invalid;
+        }
+
+        return span > MaxDuration ? throw invalid : span;
     }
 
     /// <summary>Parses <c>key=value,key=value</c> filters (fingerprint, source, type, kind).</summary>

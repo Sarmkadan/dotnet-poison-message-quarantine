@@ -215,4 +215,51 @@ public class CliTests
         Assert.Equal(TimeSpan.FromDays(14), CommandLineArgs.ParseDuration("2w"));
         Assert.Equal(TimeSpan.FromMinutes(30), CommandLineArgs.ParseDuration("30m"));
     }
+
+    public static TheoryData<string, TimeSpan> ValidDurations => new()
+    {
+        { "45s", TimeSpan.FromSeconds(45) },
+        { "1.5h", TimeSpan.FromMinutes(90) },
+        { "2W", TimeSpan.FromDays(14) },
+        { "0d", TimeSpan.Zero },
+        { "36500d", TimeSpan.FromDays(36500) },
+    };
+
+    [Theory]
+    [MemberData(nameof(ValidDurations))]
+    public void ParseDuration_Valid(string text, TimeSpan expected)
+    {
+        Assert.Equal(expected, CommandLineArgs.ParseDuration(text));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("d")]
+    [InlineData("7")]
+    [InlineData("7x")]
+    [InlineData("-1d")]
+    [InlineData("NaNd")]
+    [InlineData("Infinityd")]
+    [InlineData("1e999d")]
+    [InlineData("1e2d")]
+    [InlineData("99999999999d")]
+    [InlineData("36501d")]
+    [InlineData(" 7d")]
+    [InlineData("7 d")]
+    [InlineData("1,5d")]
+    public void ParseDuration_Invalid_ThrowsCliException(string text)
+    {
+        Assert.Throws<CliException>(() => CommandLineArgs.ParseDuration(text));
+    }
+
+    [Fact]
+    public async Task Purge_HugeDuration_ReturnsExitCodeTwo()
+    {
+        using var db = new TempDatabase();
+
+        var (code, _, err) = await Run(db, "purge", "--older-than", "800000d");
+
+        Assert.Equal(2, code);
+        Assert.StartsWith("error:", err, StringComparison.Ordinal);
+    }
 }
