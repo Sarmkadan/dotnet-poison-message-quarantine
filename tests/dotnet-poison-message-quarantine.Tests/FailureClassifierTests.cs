@@ -71,4 +71,84 @@ public class FailureClassifierTests
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => new FailureClassifier(0));
     }
+
+    [Fact]
+    public void Classify_ThrowingPredicate_IsSkippedAndNextRuleApplies()
+    {
+        var failures = new List<Exception>();
+        var c = new FailureClassifier(5)
+            .When(_ => throw new InvalidOperationException("boom"), FailureKind.Permanent)
+            .On<TimeoutException>(FailureKind.Transient);
+        c.PredicateFailed = failures.Add;
+
+        Assert.Equal(FailureKind.Transient, c.Classify(new TimeoutException(), 1));
+        Assert.IsType<InvalidOperationException>(Assert.Single(failures));
+    }
+
+    [Fact]
+    public void Classify_ThrowingPredicate_NoOtherRule_UsesDefaultKind()
+    {
+        var c = new FailureClassifier(5)
+        {
+            DefaultKind = FailureKind.Permanent,
+        };
+        c.When(_ => throw new InvalidOperationException("boom"), FailureKind.Transient);
+
+        Assert.Equal(FailureKind.Permanent, c.Classify(new TimeoutException(), 1));
+    }
+
+    [Fact]
+    public void Classify_ThrowingPredicateFailedCallback_DoesNotEscape()
+    {
+        var c = new FailureClassifier(5)
+            .When(_ => throw new InvalidOperationException("boom"), FailureKind.Permanent)
+            .On<TimeoutException>(FailureKind.Transient);
+        c.PredicateFailed = _ => throw new InvalidOperationException("callback");
+
+        Assert.Equal(FailureKind.Transient, c.Classify(new TimeoutException(), 1));
+    }
+
+    [Fact]
+    public async Task Classify_ConcurrentWithRuleRegistration_DoesNotThrow()
+    {
+        var c = FailureClassifier.CreateDefault();
+
+        var classifyTasks = Enumerable.Range(0, 4)
+            .Select(_ => Task.Run(() =>
+            {
+                var mismatches = 0;
+                for (var i = 0; i < 20_000; i++)
+                {
+                    if (c.Classify(new FormatException(), 1) != FailureKind.Permanent)
+                    {
+                        mismatches++;
+                    }
+                }
+
+                return mismatches;
+            }))
+            .ToArray();
+        var registerTask = Task.Run(() =>
+        {
+            for (var i = 0; i < 2_000; i++)
+            {
+                c.On<InvalidCastException>(FailureKind.Transient);
+            }
+        });
+
+        await registerTask;
+        var mismatches = await Task.WhenAll(classifyTasks);
+        Assert.All(mismatches, count => Assert.Equal(0, count));
+    }
+
+    [Fact]
+    public void On_AfterClassify_NewRuleIsVisible()
+    {
+        var c = new FailureClassifier(5);
+        Assert.Equal(FailureKind.Transient, c.Classify(new IOException(), 1));
+
+        c.On<IOException>(FailureKind.Permanent);
+
+        Assert.Equal(FailureKind.Permanent, c.Classify(new IOException(), 1));
+    }
 }

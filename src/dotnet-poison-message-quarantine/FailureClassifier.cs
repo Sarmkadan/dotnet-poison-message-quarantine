@@ -18,7 +18,10 @@ public enum FailureKind
 /// </summary>
 public sealed class FailureClassifier
 {
-    private readonly List<(Func<Exception, bool> Match, FailureKind Kind)> _rules = [];
+    private readonly object _rulesLock = new();
+
+    // Copy-on-write: writers replace the array under _rulesLock, readers take one snapshot per call.
+    private volatile (Func<Exception, bool> Match, FailureKind Kind)[] _rules = [];
 
     /// <summary>Creates a classifier with the given attempt budget.</summary>
     public FailureClassifier(int maxAttempts = 5)
@@ -32,6 +35,13 @@ public sealed class FailureClassifier
 
     /// <summary>Gets or sets the kind used when no rule matches.</summary>
     public FailureKind DefaultKind { get; set; } = FailureKind.Transient;
+
+    /// <summary>
+    /// Gets or sets a callback that receives the exception thrown by a rule predicate. The throwing rule is treated as
+    /// not matching and classification continues with the next rule. Exceptions thrown by the callback are ignored.
+    /// Set it before classification starts; the callback may run on any thread that calls <see cref="Classify"/>.
+    /// </summary>
+    public Action<Exception>? PredicateFailed { get; set; }
 
     /// <summary>Creates a classifier with sensible defaults for common .NET exceptions.</summary>
     public static FailureClassifier CreateDefault(int maxAttempts = 5)
@@ -50,7 +60,7 @@ public sealed class FailureClassifier
     public FailureClassifier On<TException>(FailureKind kind, Func<TException, bool>? predicate = null)
         where TException : Exception
     {
-        _rules.Add((ex => ex is TException typed && (predicate is null || predicate(typed)), kind));
+        AddRule((ex => ex is TException typed && (predicate is null || predicate(typed)), kind));
         return this;
     }
 
@@ -58,8 +68,16 @@ public sealed class FailureClassifier
     public FailureClassifier When(Func<Exception, bool> predicate, FailureKind kind)
     {
         ArgumentNullException.ThrowIfNull(predicate);
-        _rules.Add((predicate, kind));
+        AddRule((predicate, kind));
         return this;
+    }
+
+    private void AddRule((Func<Exception, bool> Match, FailureKind Kind) rule)
+    {
+        lock (_rulesLock)
+        {
+            _rules = [.. _rules, rule];
+        }
     }
 
     /// <summary>
@@ -80,11 +98,12 @@ public sealed class FailureClassifier
 
     private FailureKind? MatchRules(Exception exception)
     {
+        var rules = _rules;
         foreach (var ex in ExceptionFingerprint.Flatten(exception))
         {
-            foreach (var (match, kind) in _rules)
+            foreach (var (match, kind) in rules)
             {
-                if (match(ex))
+                if (IsMatch(match, ex))
                 {
                     return kind;
                 }
@@ -92,5 +111,39 @@ public sealed class FailureClassifier
         }
 
         return null;
+    }
+
+    private bool IsMatch(Func<Exception, bool> match, Exception ex)
+    {
+        try
+        {
+            return match(ex);
+        }
+#pragma warning disable CA1031 // A user predicate must not abort classification; a throwing predicate counts as no match.
+        catch (Exception predicateFailure)
+#pragma warning restore CA1031
+        {
+            NotifyPredicateFailed(predicateFailure);
+            return false;
+        }
+    }
+
+    private void NotifyPredicateFailed(Exception predicateFailure)
+    {
+        var callback = PredicateFailed;
+        if (callback is null)
+        {
+            return;
+        }
+
+        try
+        {
+            callback(predicateFailure);
+        }
+#pragma warning disable CA1031 // A diagnostics callback must not break classification.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+        }
     }
 }
