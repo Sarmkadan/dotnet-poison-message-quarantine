@@ -58,6 +58,71 @@ public class ExceptionFingerprintTests
         Assert.Equal(expected, ExceptionFingerprint.NormalizeMessage(input));
     }
 
+    [Theory]
+    [InlineData("Can't parse 'abc', don't retry", "Can't parse '<value>', don't retry")]
+    [InlineData("Customer O'Brien's order 17 failed", "Customer O'Brien's order <n> failed")]
+    [InlineData("Field 'a' and 'b' invalid", "Field '<value>' and '<value>' invalid")]
+    public void NormalizeMessage_Apostrophes(string input, string expected)
+    {
+        Assert.Equal(expected, ExceptionFingerprint.NormalizeMessage(input));
+    }
+
+    [Fact]
+    public void NormalizeMessage_SameTemplateDifferentValues_AreEqual()
+    {
+        Assert.Equal(
+            ExceptionFingerprint.NormalizeMessage("Can't parse 'abc'"),
+            ExceptionFingerprint.NormalizeMessage("Can't parse 'xyz-42'"));
+    }
+
+    [Fact]
+    public void NormalizeMessage_HugeMessage_IsBounded()
+    {
+        var builder = new System.Text.StringBuilder(5_000_000);
+        while (builder.Length < 5_000_000)
+        {
+            builder.Append("x1 ");
+        }
+
+        builder.Length = 5_000_000;
+
+        var result = ExceptionFingerprint.NormalizeMessage(builder.ToString());
+
+        Assert.True(result.Length <= 2048 + 32, $"length {result.Length}");
+        Assert.EndsWith("<truncated>", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NormalizeMessage_Properties()
+    {
+        string[] alphabet =
+        [
+            "a", "Z", "q", "0", "7", "9", "'", "\"", "-", "0x", "{", "}", " ",
+            "é", "Ж", "ß", "\U0001F600", "\U0001D538",
+        ];
+        var random = new Random(12345);
+
+        for (var i = 0; i < 2000; i++)
+        {
+            var target = random.Next(0, 301);
+            var builder = new System.Text.StringBuilder();
+            while (builder.Length < target)
+            {
+                var token = alphabet[random.Next(alphabet.Length)];
+                if (builder.Length + token.Length <= target)
+                {
+                    builder.Append(token);
+                }
+            }
+
+            var input = builder.ToString();
+            var once = ExceptionFingerprint.NormalizeMessage(input);
+
+            Assert.Equal(once, ExceptionFingerprint.NormalizeMessage(once));
+            Assert.False(once.Any(char.IsDigit), $"digit left in normalized input #{i}");
+        }
+    }
+
     [Fact]
     public void Flatten_ReturnsOutermostFirst()
     {

@@ -11,6 +11,9 @@ namespace PoisonMessageQuarantine;
 /// </summary>
 public static partial class ExceptionFingerprint
 {
+    private const int MaxNormalizedLength = 2048;
+    private const string TruncatedMarker = "<truncated>";
+
     /// <summary>Returns the exception and all nested inner/aggregate exceptions, outermost first.</summary>
     public static IEnumerable<Exception> Flatten(Exception exception)
     {
@@ -41,16 +44,41 @@ public static partial class ExceptionFingerprint
         }
     }
 
-    /// <summary>Normalizes an exception message by replacing volatile tokens with placeholders.</summary>
+    /// <summary>
+    /// Normalizes an exception message by replacing volatile tokens with placeholders. Only the first 2048 characters
+    /// are normalized; a longer message is cut there and suffixed with <c>&lt;truncated&gt;</c>, so fingerprints of
+    /// messages longer than 2048 characters change with this release.
+    /// </summary>
     public static string NormalizeMessage(string message)
     {
         ArgumentNullException.ThrowIfNull(message);
+        var truncated = message.Length > MaxNormalizedLength;
+        if (truncated)
+        {
+            message = message[..CutLength(message, MaxNormalizedLength)];
+        }
+
         var result = GuidRegex().Replace(message, "<guid>");
         result = QuotedRegex().Replace(result, "'<value>'");
         result = HexRegex().Replace(result, "<hex>");
         result = NumberRegex().Replace(result, "<n>");
-        return result.Trim();
+        result = result.Trim();
+        if (!truncated)
+        {
+            return result;
+        }
+
+        if (result.Length > MaxNormalizedLength)
+        {
+            result = result[..CutLength(result, MaxNormalizedLength)];
+        }
+
+        return result + TruncatedMarker;
     }
+
+    /// <summary>Returns the length of the prefix of <paramref name="text"/> to keep, never splitting a surrogate pair.</summary>
+    private static int CutLength(string text, int maxLength) =>
+        char.IsHighSurrogate(text[maxLength - 1]) ? maxLength - 1 : maxLength;
 
     /// <summary>Computes a 16-character hexadecimal fingerprint using <see cref="FingerprintOptions.Default"/>.</summary>
     public static string Compute(Exception exception) => Compute(exception, FingerprintOptions.Default);
@@ -170,7 +198,7 @@ public static partial class ExceptionFingerprint
     [GeneratedRegex(@"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")]
     private static partial Regex GuidRegex();
 
-    [GeneratedRegex(@"'[^']*'|""[^""]*""")]
+    [GeneratedRegex(@"(?<![\p{L}\p{N}>])'[^']*'(?![\p{L}\p{N}<])|""[^""]*""")]
     private static partial Regex QuotedRegex();
 
     [GeneratedRegex(@"\b0x[0-9a-fA-F]+\b")]
