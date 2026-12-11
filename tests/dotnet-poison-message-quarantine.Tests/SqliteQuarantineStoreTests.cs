@@ -144,4 +144,49 @@ public class SqliteQuarantineStoreTests
 
         Assert.True(await reopened.TryClaimForReplayAsync("m1", "orders", DateTimeOffset.UtcNow.AddMinutes(5)));
     }
+
+    [Fact]
+    public async Task Constructor_PathContainingEqualsSign_IsTreatedAsFile()
+    {
+        using var temp = new TempDatabase();
+        var dir = System.IO.Path.Combine(temp.Directory, "env=prod");
+        System.IO.Directory.CreateDirectory(dir);
+        var path = System.IO.Path.Combine(dir, "quarantine.db");
+        var store = new SqliteQuarantineStore(path);
+
+        await store.UpsertAsync(Samples.Message("m1"));
+
+        Assert.NotNull(await store.GetAsync("m1", "orders"));
+        Assert.True(System.IO.File.Exists(path));
+    }
+
+    [Fact]
+    public async Task Constructor_FileNameContainingEqualsSign_IsTreatedAsFile()
+    {
+        using var temp = new TempDatabase();
+        var path = System.IO.Path.Combine(temp.Directory, "a=b.db");
+        var store = new SqliteQuarantineStore(path);
+
+        await store.UpsertAsync(Samples.Message("m1"));
+
+        Assert.NotNull(await store.GetAsync("m1", "orders"));
+        Assert.True(System.IO.File.Exists(path));
+    }
+
+    [Fact]
+    public async Task Constructor_ConnectionString_StillAccepted()
+    {
+        using var db = new TempDatabase();
+        var store = new SqliteQuarantineStore($"Data Source={db.Path};Pooling=False");
+
+        await store.UpsertAsync(Samples.Message("m1"));
+
+        Assert.NotNull(await db.Store.GetAsync("m1", "orders"));
+    }
+
+    [Fact]
+    public void Constructor_Whitespace_Throws()
+    {
+        Assert.Throws<ArgumentException>(() => new SqliteQuarantineStore("  "));
+    }
 }

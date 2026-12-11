@@ -19,9 +19,7 @@ public sealed class SqliteQuarantineStore : IQuarantineStore
     public SqliteQuarantineStore(string pathOrConnectionString)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pathOrConnectionString);
-        _connectionString = pathOrConnectionString.Contains('=', StringComparison.Ordinal)
-            ? pathOrConnectionString
-            : new SqliteConnectionStringBuilder { DataSource = pathOrConnectionString, Pooling = false }.ToString();
+        _connectionString = BuildConnectionString(pathOrConnectionString);
     }
 
     /// <inheritdoc />
@@ -193,6 +191,27 @@ public sealed class SqliteQuarantineStore : IQuarantineStore
         cmd.CommandText = "DELETE FROM quarantined_messages WHERE last_seen < $before";
         cmd.Parameters.AddWithValue("$before", lastSeenBefore.ToUnixTimeMilliseconds());
         return await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Returns <paramref name="value"/> unchanged when it parses as a connection string with a non-empty
+    /// <c>Data Source</c>; otherwise wraps it as a file path with pooling disabled.
+    /// </summary>
+    private static string BuildConnectionString(string value)
+    {
+        try
+        {
+            if (new SqliteConnectionStringBuilder(value).DataSource.Length > 0)
+            {
+                return value;
+            }
+        }
+        catch (ArgumentException)
+        {
+            // Not a connection string (for example "/data/env=prod/q.db"): treat the value as a file path.
+        }
+
+        return new SqliteConnectionStringBuilder { DataSource = value, Pooling = false }.ToString();
     }
 
     private static string BuildWhere(SqliteCommand cmd, QuarantineFilter filter)
