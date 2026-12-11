@@ -262,4 +262,53 @@ public class CliTests
         Assert.Equal(2, code);
         Assert.StartsWith("error:", err, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task List_MissingDatabase_ReturnsTwoAndDoesNotCreateFile()
+    {
+        using var db = new TempDatabase();
+
+        var (code, _, err) = await Run(db, "list");
+
+        Assert.Equal(2, code);
+        Assert.Contains("database not found", err, StringComparison.Ordinal);
+        Assert.False(File.Exists(db.Path));
+    }
+
+    [Fact]
+    public async Task List_FileIsNotADatabase_ReturnsTwo()
+    {
+        using var db = new TempDatabase();
+        await File.WriteAllTextAsync(db.Path, new string('x', 4096));
+
+        var (code, _, err) = await Run(db, "list");
+
+        Assert.Equal(2, code);
+        Assert.StartsWith("error:", err, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Replay_OutPathIsDirectory_ReturnsTwoAndKeepsMessages()
+    {
+        using var db = new TempDatabase();
+        await db.Store.UpsertAsync(Samples.Message("1"));
+
+        var (code, _, err) = await Run(db, "replay", "--out", db.Directory);
+
+        Assert.Equal(2, code);
+        Assert.StartsWith("error:", err, StringComparison.Ordinal);
+        var message = Assert.Single(await db.Store.ListAsync(QuarantineFilter.All));
+        Assert.Equal(0, message.ReplayCount);
+    }
+
+    [Fact]
+    public async Task UnknownCommand_MissingDatabase_StillReportsUnknownCommand()
+    {
+        using var db = new TempDatabase();
+
+        var (code, _, err) = await Run(db, "frobnicate");
+
+        Assert.Equal(2, code);
+        Assert.Contains("unknown command", err, StringComparison.Ordinal);
+    }
 }

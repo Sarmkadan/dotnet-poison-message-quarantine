@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 
 namespace PoisonMessageQuarantine.Cli;
 
@@ -33,7 +34,13 @@ internal sealed class CliApp(TextWriter stdout, TextWriter stderr, TimeProvider 
         try
         {
             var parsed = CommandLineArgs.Parse(args);
-            var dbPath = parsed.Get("--db") ?? Environment.GetEnvironmentVariable("QUARANTINE_DB") ?? "quarantine.db";
+            if (!IsKnownCommand(parsed.Command))
+            {
+                throw new CliException($"unknown command '{parsed.Command}'");
+            }
+
+            var dbPath = ResolveDatabasePath(parsed);
+            EnsureDatabaseExists(dbPath);
             var store = new SqliteQuarantineStore(dbPath);
             return parsed.Command switch
             {
@@ -47,9 +54,51 @@ internal sealed class CliApp(TextWriter stdout, TextWriter stderr, TimeProvider 
         }
         catch (CliException ex)
         {
-            await stderr.WriteLineAsync($"error: {ex.Message}").ConfigureAwait(false);
-            return 2;
+            return await FailAsync(ex.Message).ConfigureAwait(false);
         }
+        catch (SqliteException ex)
+        {
+            return await FailAsync($"database error: {ex.Message}").ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return await FailAsync(ex.Message).ConfigureAwait(false);
+        }
+    }
+
+    private static bool IsKnownCommand(string command) =>
+        command is "list" or "show" or "diff" or "replay" or "purge";
+
+    /// <summary>Resolves the database path from <c>--db</c>, then <c>QUARANTINE_DB</c>, then <c>quarantine.db</c>.</summary>
+    /// <exception cref="CliException">The <c>--db</c> value is empty or whitespace.</exception>
+    private static string ResolveDatabasePath(CommandLineArgs parsed)
+    {
+        var option = parsed.Get("--db");
+        if (option is not null)
+        {
+            return string.IsNullOrWhiteSpace(option) ? throw new CliException("--db requires a path") : option;
+        }
+
+        var fromEnvironment = Environment.GetEnvironmentVariable("QUARANTINE_DB");
+        return string.IsNullOrWhiteSpace(fromEnvironment) ? "quarantine.db" : fromEnvironment;
+    }
+
+    /// <summary>
+    /// Fails when a plain path does not name an existing file, so a mistyped path does not silently create an empty
+    /// database. Values containing <c>=</c> are connection strings and are passed through to the store.
+    /// </summary>
+    private static void EnsureDatabaseExists(string dbPath)
+    {
+        if (!dbPath.Contains('=', StringComparison.Ordinal) && !File.Exists(dbPath))
+        {
+            throw new CliException($"database not found: {Path.GetFullPath(dbPath)}");
+        }
+    }
+
+    private async Task<int> FailAsync(string message)
+    {
+        await stderr.WriteLineAsync($"error: {message}").ConfigureAwait(false);
+        return 2;
     }
 
     private async Task<int> ListAsync(SqliteQuarantineStore store, CommandLineArgs args, CancellationToken ct)
