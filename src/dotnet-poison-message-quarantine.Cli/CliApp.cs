@@ -340,6 +340,25 @@ internal sealed class CliApp(TextWriter rawStdout, TextWriter rawStderr, TimePro
         }
     }
 
-    private static string Truncate(string text, int max) => text.Length <= max ? text : string.Concat(text.AsSpan(0, max - 3), "...");
+    private static string Truncate(string text, int max)
+    {
+        if (text.Length <= max)
+        {
+            return text;
+        }
+
+        if (max < 3)
+        {
+            return max <= 0 ? string.Empty : "..."[..max];
+        }
+
+        var cut = max - 3;
+        if (cut > 0 && char.IsHighSurrogate(text[cut - 1]))
+        {
+            cut--;
+        }
+
+        return string.Concat(text.AsSpan(0, cut), "...");
+    }
 }
 #pragma warning restore CA1001

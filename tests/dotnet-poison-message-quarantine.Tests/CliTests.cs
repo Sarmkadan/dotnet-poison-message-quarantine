@@ -1,3 +1,4 @@
+using System.Text;
 using PoisonMessageQuarantine.Cli;
 
 namespace PoisonMessageQuarantine.Tests;
@@ -27,6 +28,48 @@ public class CliTests
         Assert.Contains("3 message(s) in 2 fingerprint group(s)", output, StringComparison.Ordinal);
         Assert.True(output.IndexOf("fpA", StringComparison.Ordinal) < output.IndexOf("fpB", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public async Task List_TruncationNeverSplitsSurrogatePair()
+    {
+        using var db = new TempDatabase();
+        var prefix = new string('a', 76);
+        await db.Store.UpsertAsync(WithExceptionMessage("1", prefix + "\U0001F600 and more text after the emoji"));
+
+        var (code, output, _) = await Run(db, "list");
+
+        Assert.Equal(0, code);
+        Assert.Contains(prefix + "...  (last", output, StringComparison.Ordinal);
+        var roundTripped = Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(output));
+        Assert.Equal(output, roundTripped);
+    }
+
+    [Fact]
+    public async Task List_MessageWithinWidth_IsNotTruncated()
+    {
+        using var db = new TempDatabase();
+        var message = new string('b', 79);
+        await db.Store.UpsertAsync(WithExceptionMessage("1", message));
+
+        var (code, output, _) = await Run(db, "list");
+
+        Assert.Equal(0, code);
+        Assert.Contains(message + "  (last", output, StringComparison.Ordinal);
+    }
+
+    private static QuarantinedMessage WithExceptionMessage(string id, string exceptionMessage) => new()
+    {
+        MessageId = id,
+        Source = "orders",
+        Payload = Encoding.UTF8.GetBytes("{}"),
+        Headers = new Dictionary<string, string>(),
+        ExceptionChain = [new ExceptionInfo("System.FormatException", exceptionMessage, "Handler.Run", null)],
+        Fingerprint = "fp-" + id,
+        Kind = FailureKind.Permanent,
+        Attempts = 1,
+        FirstSeen = Samples.T0,
+        LastSeen = Samples.T0,
+    };
 
     [Fact]
     public async Task Show_PrintsChainAndPrettyPayload()
