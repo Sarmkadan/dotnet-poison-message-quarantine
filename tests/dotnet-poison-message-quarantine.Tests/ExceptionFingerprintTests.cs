@@ -48,6 +48,54 @@ public class ExceptionFingerprintTests
         Assert.Equal(ExceptionFingerprint.Compute(ex), ExceptionFingerprint.Compute(ExceptionInfo.Capture(ex)));
     }
 
+    [Fact]
+    public void Compute_AggregateInnerOrder_DoesNotMatter()
+    {
+        var timeout = Thrown(() => new TimeoutException("t 1"));
+        var format = Thrown(() => new FormatException("bad"));
+        var a = new AggregateException(timeout, format);
+        var b = new AggregateException(format, timeout);
+        Assert.Equal(ExceptionFingerprint.Compute(a), ExceptionFingerprint.Compute(b));
+    }
+
+    [Fact]
+    public void Compute_AggregateDuplicateInners_Collapse()
+    {
+        var three = new AggregateException(Enumerable.Range(0, 3).Select(_ => Thrown(() => new TimeoutException("t 1"))));
+        var five = new AggregateException(Enumerable.Range(0, 5).Select(_ => Thrown(() => new TimeoutException("t 1"))));
+        Assert.Equal(ExceptionFingerprint.Compute(three), ExceptionFingerprint.Compute(five));
+    }
+
+    [Fact]
+    public void Compute_AggregateWithDifferentInnerTypes_Differ()
+    {
+        var timeout = Thrown(() => new TimeoutException("t 1"));
+        var a = new AggregateException(timeout, Thrown(() => new FormatException("bad")));
+        var b = new AggregateException(timeout, Thrown(() => new InvalidCastException("bad")));
+        Assert.NotEqual(ExceptionFingerprint.Compute(a), ExceptionFingerprint.Compute(b));
+    }
+
+    [Fact]
+    public void Compute_AggregateCapturedChain_MatchesLive()
+    {
+        var nested = new AggregateException(
+            Thrown(() => new TimeoutException("t 1")),
+            Thrown(() => new FormatException("bad")));
+        var ex = Thrown(() => new AggregateException(nested, Thrown(() => new TimeoutException("t 2"))));
+        Assert.Equal(ExceptionFingerprint.Compute(ex), ExceptionFingerprint.Compute(ExceptionInfo.Capture(ex)));
+    }
+
+    [Fact]
+    public void Compute_NonAggregateChain_FingerprintIsPinned()
+    {
+        var chain = new[]
+        {
+            new ExceptionInfo("System.InvalidOperationException", "outer 1", "A.B", null),
+            new ExceptionInfo("System.FormatException", "bad 'x'", "C.D", null),
+        };
+        Assert.Equal("42d1b4404729192e", ExceptionFingerprint.Compute(chain));
+    }
+
     [Theory]
     [InlineData("Timeout after 3000 ms", "Timeout after <n> ms")]
     [InlineData("Field 'customerId' invalid", "Field '<value>' invalid")]

@@ -90,31 +90,40 @@ public static partial class ExceptionFingerprint
     public static string Compute(Exception exception, FingerprintOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        var sb = new StringBuilder();
-        foreach (var ex in Flatten(exception))
-        {
-            sb.Append(ex.GetType().FullName).Append('|');
-            sb.Append(NormalizeMessage(ex.Message)).Append('|');
-            sb.Append(TopFrame(ex, options)).Append('\n');
-        }
-
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
-        return Convert.ToHexStringLower(hash, 0, 8);
+        return HashEntries(Flatten(exception).Select(ex =>
+            (ex.GetType().FullName ?? string.Empty, ex.Message, TopFrame(ex, options))));
     }
 
     /// <summary>Computes a fingerprint from a captured exception chain (used when the live exception is gone).</summary>
     public static string Compute(IReadOnlyList<ExceptionInfo> chain)
     {
         ArgumentNullException.ThrowIfNull(chain);
-        var sb = new StringBuilder();
-        foreach (var info in chain)
+        return HashEntries(chain.Select(info => (info.Type, info.Message, info.TopFrame)));
+    }
+
+    private const string AggregateTypeName = "System.AggregateException";
+
+    /// <summary>
+    /// Hashes one line per entry. Aggregate entries ignore their message, and when the chain contains one the lines
+    /// after the first are de-duplicated and sorted, because aggregate inner exceptions arrive in completion order.
+    /// </summary>
+    private static string HashEntries(IEnumerable<(string Type, string Message, string TopFrame)> entries)
+    {
+        var lines = new List<string>();
+        var hasAggregate = false;
+        foreach (var (type, message, topFrame) in entries)
         {
-            sb.Append(info.Type).Append('|');
-            sb.Append(NormalizeMessage(info.Message)).Append('|');
-            sb.Append(info.TopFrame).Append('\n');
+            var isAggregate = type == AggregateTypeName;
+            hasAggregate |= isAggregate;
+            lines.Add(type + "|" + NormalizeMessage(isAggregate ? string.Empty : message) + "|" + topFrame + "\n");
         }
 
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
+        if (hasAggregate)
+        {
+            lines = [lines[0], .. lines.Skip(1).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+        }
+
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(string.Concat(lines)));
         return Convert.ToHexStringLower(hash, 0, 8);
     }
 
