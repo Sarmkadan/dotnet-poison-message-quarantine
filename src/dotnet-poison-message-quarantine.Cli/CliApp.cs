@@ -20,7 +20,6 @@ internal sealed class CliApp(TextWriter stdout, TextWriter stderr, TimeProvider 
         filter keys: fingerprint, source, type, kind
         """;
 
-    private static readonly JsonSerializerOptions JsonLines = new() { WriteIndented = false };
     private static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
 
     public async Task<int> RunAsync(IReadOnlyList<string> args, CancellationToken cancellationToken = default)
@@ -219,45 +218,61 @@ internal sealed class CliApp(TextWriter stdout, TextWriter stderr, TimeProvider 
             DryRun = dryRun,
         };
 
-        StreamWriter? writer = null;
+        // A dry run never invokes the target, so the sink is not written to and no file is created.
+        await using var sink = dryRun ? new JsonLinesReplaySink(Stream.Null) : new JsonLinesReplaySink(outPath!);
+        var report = await ReplayToSinkAsync(store, policy, sink, ct).ConfigureAwait(false);
+
+        foreach (var id in report.ReplayedIds)
+        {
+            await stdout.WriteLineAsync($"{(dryRun ? "would replay" : "replayed")} {id}").ConfigureAwait(false);
+        }
+
+        foreach (var id in report.FailedIds)
+        {
+            await stderr.WriteLineAsync($"failed {id}").ConfigureAwait(false);
+        }
+
+        await stdout.WriteLineAsync($"replayed={report.Replayed} failed={report.Failed} skipped={report.Skipped}").ConfigureAwait(false);
+        return report.Failed > 0 ? 1 : 0;
+    }
+
+    /// <summary>
+    /// Replays matching messages into <paramref name="sink"/>. A sink I/O failure aborts the run before the message
+    /// that failed is removed or charged a replay, so the remaining messages keep their replay budget.
+    /// </summary>
+    /// <exception cref="CliException">The sink could not be written; the message names the sink's destination.</exception>
+    internal static async Task<ReplayReport> ReplayToSinkAsync(
+        IQuarantineStore store,
+        ReplayPolicy policy,
+        JsonLinesReplaySink sink,
+        CancellationToken ct)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Exception? sinkFailure = null;
+
         try
         {
-            if (!dryRun)
-            {
-                writer = new StreamWriter(outPath!, append: true, new UTF8Encoding(false));
-            }
-
-            var report = await new QuarantineReplayer(store).ReplayAsync(
+            // The replayer must see the linked token: it only rethrows cancellation it was given.
+            return await new QuarantineReplayer(store).ReplayAsync(
                 policy,
                 async (envelope, token) =>
                 {
-                    var line = JsonSerializer.Serialize(
-                        new
-                        {
-                            messageId = envelope.MessageId,
-                            source = envelope.Source,
-                            headers = envelope.Headers,
-                            payloadBase64 = Convert.ToBase64String(envelope.Payload.Span),
-                        },
-                        JsonLines);
-                    await writer!.WriteLineAsync(line.AsMemory(), token).ConfigureAwait(false);
+                    try
+                    {
+                        await sink.WriteAsync(envelope, token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        sinkFailure = ex;
+                        linked.Cancel();
+                        throw new OperationCanceledException(linked.Token);
+                    }
                 },
-                ct).ConfigureAwait(false);
-
-            foreach (var id in report.ReplayedIds)
-            {
-                await stdout.WriteLineAsync($"{(dryRun ? "would replay" : "replayed")} {id}").ConfigureAwait(false);
-            }
-
-            await stdout.WriteLineAsync($"replayed={report.Replayed} failed={report.Failed} skipped={report.Skipped}").ConfigureAwait(false);
-            return report.Failed > 0 ? 1 : 0;
+                linked.Token).ConfigureAwait(false);
         }
-        finally
+        catch (OperationCanceledException) when (sinkFailure is not null)
         {
-            if (writer is not null)
-            {
-                await writer.DisposeAsync().ConfigureAwait(false);
-            }
+            throw new CliException($"cannot write to {sink.Destination}: {sinkFailure.Message}");
         }
     }
 
