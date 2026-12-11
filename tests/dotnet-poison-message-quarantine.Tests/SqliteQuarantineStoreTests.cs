@@ -189,4 +189,61 @@ public class SqliteQuarantineStoreTests
     {
         Assert.Throws<ArgumentException>(() => new SqliteQuarantineStore("  "));
     }
+
+    [Fact]
+    public async Task NewDatabase_IsCreatedOwnerOnly()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var db = new TempDatabase();
+        await db.Store.UpsertAsync(Samples.Message("m1"));
+
+        Assert.Equal(OwnerOnly, System.IO.File.GetUnixFileMode(db.Path));
+        var wal = db.Path + "-wal";
+        if (System.IO.File.Exists(wal))
+        {
+            Assert.Equal(OwnerOnly, System.IO.File.GetUnixFileMode(wal));
+        }
+    }
+
+    [Fact]
+    public async Task ExistingDatabase_KeepsItsMode()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var temp = new TempDatabase();
+        var path = System.IO.Path.Combine(temp.Directory, "shared.db");
+        System.IO.File.WriteAllBytes(path, []);
+        System.IO.File.SetUnixFileMode(path, OwnerOnly | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+        var store = new SqliteQuarantineStore(path);
+
+        await store.UpsertAsync(Samples.Message("m1"));
+
+        Assert.Equal(OwnerOnly | UnixFileMode.GroupRead | UnixFileMode.OtherRead, System.IO.File.GetUnixFileMode(path));
+    }
+
+    [Fact]
+    public async Task ConcurrentFirstOpen_OnNewPath_DoesNotThrow()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var temp = new TempDatabase();
+        var path = System.IO.Path.Combine(temp.Directory, "race.db");
+
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(i =>
+            new SqliteQuarantineStore(path).UpsertAsync(Samples.Message($"c{i}"))));
+
+        Assert.Equal(OwnerOnly, System.IO.File.GetUnixFileMode(path));
+    }
+
+    private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
 }

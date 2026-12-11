@@ -12,6 +12,7 @@ public sealed class SqliteQuarantineStore : IQuarantineStore
         "message_id, source, payload, headers, exception_chain, fingerprint, exception_type, kind, attempts, first_seen, last_seen, replay_count";
 
     private readonly string _connectionString;
+    private readonly string? _ownerOnlyDatabasePath;
     private readonly Lock _initLock = new();
     private bool _initialized;
 
@@ -19,7 +20,7 @@ public sealed class SqliteQuarantineStore : IQuarantineStore
     public SqliteQuarantineStore(string pathOrConnectionString)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pathOrConnectionString);
-        _connectionString = BuildConnectionString(pathOrConnectionString);
+        _connectionString = BuildConnectionString(pathOrConnectionString, out _ownerOnlyDatabasePath);
     }
 
     /// <inheritdoc />
@@ -197,8 +198,12 @@ public sealed class SqliteQuarantineStore : IQuarantineStore
     /// Returns <paramref name="value"/> unchanged when it parses as a connection string with a non-empty
     /// <c>Data Source</c>; otherwise wraps it as a file path with pooling disabled.
     /// </summary>
-    private static string BuildConnectionString(string value)
+    /// <param name="value">A database file path or a full connection string.</param>
+    /// <param name="filePath">The file path when <paramref name="value"/> was treated as a path; otherwise <c>null</c>.
+    /// <c>:memory:</c> is never a file path.</param>
+    private static string BuildConnectionString(string value, out string? filePath)
     {
+        filePath = null;
         try
         {
             if (new SqliteConnectionStringBuilder(value).DataSource.Length > 0)
@@ -211,7 +216,34 @@ public sealed class SqliteQuarantineStore : IQuarantineStore
             // Not a connection string (for example "/data/env=prod/q.db"): treat the value as a file path.
         }
 
+        filePath = value == ":memory:" ? null : value;
         return new SqliteConnectionStringBuilder { DataSource = value, Pooling = false }.ToString();
+    }
+
+    /// <summary>
+    /// Creates an empty file readable and writable only by its owner on Unix, so SQLite does not create it with the
+    /// process umask. An existing file keeps its mode. Errors are swallowed: SQLite reports an unusable path when it opens the file.
+    /// </summary>
+    private static void CreateOwnerOnlyFileIfMissing(string path)
+    {
+        if (OperatingSystem.IsWindows() || File.Exists(path))
+        {
+            return;
+        }
+
+        try
+        {
+            using var stream = new FileStream(path, new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
+            });
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // Another process created the file first, or the path is unusable.
+        }
     }
 
     private static string BuildWhere(SqliteCommand cmd, QuarantineFilter filter)
@@ -276,6 +308,15 @@ public sealed class SqliteQuarantineStore : IQuarantineStore
 
     private async Task<SqliteConnection> OpenAsync(CancellationToken cancellationToken)
     {
+        if (_ownerOnlyDatabasePath is not null)
+        {
+            // Created before SQLite opens them, so they do not get the umask mode. SQLite deletes -wal and -shm when
+            // the last connection closes and this store opens a connection per call, so they are pre-created on every open.
+            CreateOwnerOnlyFileIfMissing(_ownerOnlyDatabasePath);
+            CreateOwnerOnlyFileIfMissing(_ownerOnlyDatabasePath + "-wal");
+            CreateOwnerOnlyFileIfMissing(_ownerOnlyDatabasePath + "-shm");
+        }
+
         var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         if (!_initialized)
