@@ -363,4 +363,203 @@ public class QuarantineConsumerTests
         var stored = await db.Store.GetAsync("bad", "orders");
         Assert.Equal(2, stored!.Attempts);
     }
+
+    private static MessageEnvelope EnvelopeAt(string id, int deliveryAttempt) =>
+        MessageEnvelope.FromText(id, "orders", "{}", new Dictionary<string, string>(), deliveryAttempt);
+
+    [Fact]
+    public async Task BudgetOfOne_FirstTransientFailureIsQuarantinedAsPoison()
+    {
+        using var db = new TempDatabase();
+        var calls = 0;
+        Func<IMessageEnvelope, CancellationToken, Task> handler = (_, _) =>
+        {
+            calls++;
+            throw new TimeoutException();
+        };
+        var wrapped = handler.ConsumeWithQuarantine(new QuarantineOptions(db.Store) { Classifier = FailureClassifier.CreateDefault(1) });
+
+        var result = await wrapped(Envelope("m1"), CancellationToken.None);
+
+        Assert.Equal(ConsumeOutcome.Quarantined, result.Outcome);
+        Assert.Equal(FailureKind.Poison, result.Kind);
+        Assert.Equal(1, calls);
+        Assert.Equal(1, result.Attempts);
+        Assert.Equal(1, (await db.Store.GetAsync("m1", "orders"))!.Attempts);
+    }
+
+    [Fact]
+    public async Task IncomingAttemptAboveBudget_TransientFailureQuarantinesOnceAsPoisonWithIncomingAttempts()
+    {
+        using var db = new TempDatabase();
+        var calls = 0;
+        Func<IMessageEnvelope, CancellationToken, Task> handler = (_, _) =>
+        {
+            calls++;
+            throw new TimeoutException();
+        };
+        var wrapped = handler.ConsumeWithQuarantine(new QuarantineOptions(db.Store) { Classifier = FailureClassifier.CreateDefault(3) });
+
+        var result = await wrapped(EnvelopeAt("m1", 7), CancellationToken.None);
+
+        Assert.Equal(ConsumeOutcome.Quarantined, result.Outcome);
+        Assert.Equal(FailureKind.Poison, result.Kind);
+        Assert.Equal(1, calls);
+        Assert.Equal(7, result.Attempts);
+        Assert.Equal(7, (await db.Store.GetAsync("m1", "orders"))!.Attempts);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(-100)]
+    public async Task NonPositiveDeliveryAttempt_IsTreatedAsFirstAttempt(int deliveryAttempt)
+    {
+        using var db = new TempDatabase();
+        var delays = new List<int>();
+        Func<IMessageEnvelope, CancellationToken, Task> handler = (_, _) => throw new TimeoutException();
+        var wrapped = handler.ConsumeWithQuarantine(new QuarantineOptions(db.Store)
+        {
+            Classifier = FailureClassifier.CreateDefault(3),
+            RetryDelay = n =>
+            {
+                delays.Add(n);
+                return TimeSpan.Zero;
+            },
+        });
+
+        var result = await wrapped(EnvelopeAt("m1", deliveryAttempt), CancellationToken.None);
+
+        Assert.Equal(FailureKind.Poison, result.Kind);
+        Assert.Equal(3, result.Attempts);
+        Assert.Equal(new List<int> { 1, 2 }, delays);
+    }
+
+    [Fact]
+    public async Task RetryDelay_ReceivesOneBasedAttemptNumberOfTheFailedAttempt()
+    {
+        using var db = new TempDatabase();
+        var delays = new List<int>();
+        Func<IMessageEnvelope, CancellationToken, Task> handler = (_, _) => throw new TimeoutException();
+        var wrapped = handler.ConsumeWithQuarantine(new QuarantineOptions(db.Store)
+        {
+            Classifier = FailureClassifier.CreateDefault(5),
+            RetryDelay = n =>
+            {
+                delays.Add(n);
+                return TimeSpan.Zero;
+            },
+        });
+
+        var result = await wrapped(EnvelopeAt("m1", 2), CancellationToken.None);
+
+        Assert.Equal(5, result.Attempts);
+        Assert.Equal(new List<int> { 2, 3, 4 }, delays);
+    }
+
+    [Fact]
+    public async Task DefaultKindPermanentWithNoRules_QuarantinesAsPermanentOnFirstFailure()
+    {
+        using var db = new TempDatabase();
+        var calls = 0;
+        Func<IMessageEnvelope, CancellationToken, Task> handler = (_, _) =>
+        {
+            calls++;
+            throw new TimeoutException();
+        };
+        var wrapped = handler.ConsumeWithQuarantine(new QuarantineOptions(db.Store)
+        {
+            Classifier = new FailureClassifier(3) { DefaultKind = FailureKind.Permanent },
+        });
+
+        var result = await wrapped(EnvelopeAt("m1", 2), CancellationToken.None);
+
+        Assert.Equal(ConsumeOutcome.Quarantined, result.Outcome);
+        Assert.Equal(FailureKind.Permanent, result.Kind);
+        Assert.Equal(1, calls);
+        Assert.Equal(2, result.Attempts);
+    }
+
+    [Fact]
+    public async Task Attempts_EqualStartPlusInvocationsMinusOne_ForAllBudgetsStartsAndFailureCounts()
+    {
+        using var db = new TempDatabase();
+        var id = 0;
+        for (var max = 1; max <= 5; max++)
+        {
+            for (var start = -1; start <= 8; start++)
+            {
+                for (var failures = 0; failures <= 7; failures++)
+                {
+                    var calls = 0;
+                    var delays = new List<int>();
+                    Func<IMessageEnvelope, CancellationToken, Task> handler = (_, _) =>
+                    {
+                        calls++;
+                        return calls <= failures ? throw new TimeoutException() : Task.CompletedTask;
+                    };
+                    var wrapped = handler.ConsumeWithQuarantine(new QuarantineOptions(db.Store)
+                    {
+                        Classifier = FailureClassifier.CreateDefault(max),
+                        RetryDelay = n =>
+                        {
+                            delays.Add(n);
+                            return TimeSpan.Zero;
+                        },
+                    });
+
+                    var first = Math.Max(1, start);
+                    var result = await wrapped(EnvelopeAt($"m{id++}", start), CancellationToken.None);
+
+                    // Model: attempt numbers start at `first`; a transient failure at attempt >= max is poison.
+                    var expectedCalls = 0;
+                    var expectedOutcome = ConsumeOutcome.Succeeded;
+                    for (var attempt = first; ; attempt++)
+                    {
+                        expectedCalls++;
+                        if (expectedCalls > failures)
+                        {
+                            break;
+                        }
+
+                        if (attempt >= max)
+                        {
+                            expectedOutcome = ConsumeOutcome.Quarantined;
+                            break;
+                        }
+                    }
+
+                    var context = $"max={max} start={start} failures={failures}";
+                    Assert.True(expectedOutcome == result.Outcome, context);
+                    Assert.True(expectedCalls == calls, context);
+                    Assert.True(first + calls - 1 == result.Attempts, context);
+                    Assert.Equal(Enumerable.Range(first, Math.Max(0, calls - 1)), delays);
+                    if (expectedOutcome == ConsumeOutcome.Quarantined)
+                    {
+                        Assert.Equal(FailureKind.Poison, result.Kind);
+                        Assert.Equal(result.Attempts, (await db.Store.GetAsync($"m{id - 1}", "orders"))!.Attempts);
+                    }
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task RetryInProcessDisabled_ReportsIncomingAttemptWithoutInvokingHandlerTwice()
+    {
+        using var db = new TempDatabase();
+        var calls = 0;
+        Func<IMessageEnvelope, CancellationToken, Task> handler = (_, _) =>
+        {
+            calls++;
+            throw new TimeoutException();
+        };
+        var wrapped = handler.ConsumeWithQuarantine(new QuarantineOptions(db.Store) { RetryInProcess = false });
+
+        var result = await wrapped(EnvelopeAt("m1", 4), CancellationToken.None);
+
+        Assert.Equal(ConsumeOutcome.Retry, result.Outcome);
+        Assert.Equal(1, calls);
+        Assert.Equal(4, result.Attempts);
+    }
 }

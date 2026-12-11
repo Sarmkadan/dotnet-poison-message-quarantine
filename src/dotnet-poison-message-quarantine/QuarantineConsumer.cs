@@ -46,7 +46,11 @@ public sealed class QuarantineOptions
     /// </summary>
     public bool RetryInProcess { get; set; } = true;
 
-    /// <summary>Gets or sets the delay before in-process retry number n (1-based).</summary>
+    /// <summary>
+    /// Gets or sets the delay before the retry that follows a transient failure. The argument is the 1-based
+    /// attempt number that just failed, so a message delivered with <c>DeliveryAttempt = 3</c> first calls it with 3.
+    /// </summary>
+    /// <remarks>Called only when <see cref="RetryInProcess"/> is true. A zero or negative delay skips the wait.</remarks>
     public Func<int, TimeSpan> RetryDelay { get; set; } = _ => TimeSpan.Zero;
 
     /// <summary>Gets or sets the clock.</summary>

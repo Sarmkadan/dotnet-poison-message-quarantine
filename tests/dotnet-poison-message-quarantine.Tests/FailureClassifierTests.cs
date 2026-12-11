@@ -151,4 +151,43 @@ public class FailureClassifierTests
 
         Assert.Equal(FailureKind.Permanent, c.Classify(new IOException(), 1));
     }
+
+    [Fact]
+    public void Classify_BudgetOfOne_FirstTransientFailureIsPoison()
+    {
+        var c = FailureClassifier.CreateDefault(1);
+        Assert.Equal(FailureKind.Poison, c.Classify(new TimeoutException(), 1));
+    }
+
+    [Fact]
+    public void Classify_TransientBecomesPoisonExactlyAtBudget_ForAllBudgetsAndAttempts()
+    {
+        for (var max = 1; max <= 6; max++)
+        {
+            var c = FailureClassifier.CreateDefault(max);
+            for (var attempt = 1; attempt <= 8; attempt++)
+            {
+                var expected = attempt >= max ? FailureKind.Poison : FailureKind.Transient;
+                Assert.Equal(expected, c.Classify(new TimeoutException(), attempt));
+            }
+        }
+    }
+
+    [Fact]
+    public void Classify_AttemptAboveBudget_StaysPoisonAndDoesNotChangeKind()
+    {
+        var c = FailureClassifier.CreateDefault(3);
+        Assert.Equal(FailureKind.Poison, c.Classify(new TimeoutException(), 7));
+        Assert.Equal(FailureKind.Permanent, c.Classify(new FormatException(), 7));
+    }
+
+    [Fact]
+    public void Classify_DefaultKindPermanentWithNoRules_IsPermanentAtAnyAttempt()
+    {
+        var c = new FailureClassifier(3) { DefaultKind = FailureKind.Permanent };
+        for (var attempt = 1; attempt <= 6; attempt++)
+        {
+            Assert.Equal(FailureKind.Permanent, c.Classify(new TimeoutException(), attempt));
+        }
+    }
 }
