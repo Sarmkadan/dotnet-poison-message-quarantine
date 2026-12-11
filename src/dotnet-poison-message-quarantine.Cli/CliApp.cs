@@ -6,8 +6,13 @@ using Microsoft.Data.Sqlite;
 namespace PoisonMessageQuarantine.Cli;
 
 /// <summary>Implements the <c>quarantine</c> command-line tool.</summary>
-internal sealed class CliApp(TextWriter stdout, TextWriter stderr, TimeProvider clock)
+#pragma warning disable CA1001 // The escaping wrappers do not own the caller's writers, so nothing is disposed here.
+internal sealed class CliApp(TextWriter rawStdout, TextWriter rawStderr, TimeProvider clock)
 {
+    // Stored data (ids, headers, exception messages, payloads) is untrusted; escape control characters on output.
+    private readonly TextWriter stdout = new ControlCharEscapingWriter(rawStdout);
+    private readonly TextWriter stderr = new ControlCharEscapingWriter(rawStderr);
+
     private const string Usage = """
         usage: quarantine <command> [options]   (--db <path>, default $QUARANTINE_DB or ./quarantine.db)
 
@@ -337,3 +342,4 @@ internal sealed class CliApp(TextWriter stdout, TextWriter stderr, TimeProvider 
 
     private static string Truncate(string text, int max) => text.Length <= max ? text : string.Concat(text.AsSpan(0, max - 3), "...");
 }
+#pragma warning restore CA1001
