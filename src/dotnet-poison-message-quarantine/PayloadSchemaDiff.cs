@@ -133,11 +133,23 @@ public static class PayloadSchemaDiff
             "array" => value.ValueKind == JsonValueKind.Array,
             "string" => value.ValueKind == JsonValueKind.String,
             "number" => value.ValueKind == JsonValueKind.Number,
-            "integer" => value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out _),
+            "integer" => IsInteger(value),
             "boolean" => value.ValueKind is JsonValueKind.True or JsonValueKind.False,
             "null" => value.ValueKind == JsonValueKind.Null,
             _ => true,
         };
+    }
+
+    /// <summary>A JSON number is an integer when its value has no fractional part, so <c>1.0</c> and <c>1e3</c> qualify.</summary>
+    private static bool IsInteger(JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.Number)
+        {
+            return false;
+        }
+
+        return value.TryGetInt64(out _)
+            || (value.TryGetDouble(out var number) && double.IsFinite(number) && Math.Floor(number) == number);
     }
 
     private static string Describe(JsonElement value) => value.ValueKind switch

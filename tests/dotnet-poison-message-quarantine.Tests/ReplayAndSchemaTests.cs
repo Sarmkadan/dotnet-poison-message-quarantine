@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 
 namespace PoisonMessageQuarantine.Tests;
 
@@ -210,5 +211,107 @@ public class ReplayAndSchemaTests
         var d = Assert.Single(PayloadSchemaDiff.Compare("""{"a":1,"b":2}""", """{"type":"object","properties":{"a":{"type":"integer"}}}"""));
         Assert.Equal(SchemaDifferenceKind.ExtraProperty, d.Kind);
         Assert.False(d.IsError);
+    }
+
+    [Fact]
+    public void SchemaDiff_UnionTypeArray_AcceptsEveryListedType()
+    {
+        const string unionSchema = """{"type":"object","properties":{"note":{"type":["string","null"]}}}""";
+
+        Assert.Empty(PayloadSchemaDiff.Compare("""{"note":null}""", unionSchema));
+        Assert.Empty(PayloadSchemaDiff.Compare("""{"note":"text"}""", unionSchema));
+
+        var d = Assert.Single(PayloadSchemaDiff.Compare("""{"note":5}""", unionSchema));
+        Assert.Equal("$.note", d.Path);
+        Assert.Equal(SchemaDifferenceKind.TypeMismatch, d.Kind);
+        Assert.Contains("[string,null]", d.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SchemaDiff_IntegerVersusNumber_TreatsZeroFractionAndExponentAsInteger()
+    {
+        const string numericSchema = """{"type":"object","properties":{"i":{"type":"integer"},"n":{"type":"number"}}}""";
+
+        Assert.Empty(PayloadSchemaDiff.Compare("""{"i":1.0,"n":1.0}""", numericSchema));
+        Assert.Empty(PayloadSchemaDiff.Compare("""{"i":1e3,"n":1e3}""", numericSchema));
+
+        var diffs = PayloadSchemaDiff.Compare("""{"i":1.5,"n":1e3}""", numericSchema);
+        var d = Assert.Single(diffs);
+        Assert.Equal("$.i", d.Path);
+        Assert.Equal(SchemaDifferenceKind.TypeMismatch, d.Kind);
+    }
+
+    [Fact]
+    public void SchemaDiff_DeeplyNestedArrays_ReportsMismatchAtInnermostIndex()
+    {
+        const string nestedSchema = """{"type":"array","items":{"type":"array","items":{"type":"array","items":{"type":"integer"}}}}""";
+
+        Assert.Empty(PayloadSchemaDiff.Compare("[[[1],[2,3]],[[4]]]", nestedSchema));
+
+        var d = Assert.Single(PayloadSchemaDiff.Compare("""[[[1],[2,3]],[[4,"x"]]]""", nestedSchema));
+        Assert.Equal("$[1][0][1]", d.Path);
+        Assert.Equal(SchemaDifferenceKind.TypeMismatch, d.Kind);
+    }
+
+    [Fact]
+    public void SchemaDiff_RootArrayAgainstObjectSchema_ReportsTypeMismatchAtRoot()
+    {
+        var d = Assert.Single(PayloadSchemaDiff.Compare("[1,2]", Schema));
+
+        Assert.Equal("$", d.Path);
+        Assert.Equal(SchemaDifferenceKind.TypeMismatch, d.Kind);
+        Assert.Contains("got array", d.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SchemaDiff_EmptyObject_ReportsEveryRequiredPropertyMissing()
+    {
+        var diffs = PayloadSchemaDiff.Compare("{}", Schema);
+
+        Assert.All(diffs, d => Assert.Equal(SchemaDifferenceKind.MissingRequired, d.Kind));
+        Assert.Equal(["$.id", "$.amount", "$.currency"], diffs.Select(d => d.Path));
+    }
+
+    [Fact]
+    public void SchemaDiff_UnicodePropertyNames_MatchByDecodedNameAndReportUnexpected()
+    {
+        const string unicodeSchema = """{"type":"object","required":["名前"],"additionalProperties":false,"properties":{"名前":{"type":"string"}}}""";
+
+        // The escaped form of the required name decodes to the same property.
+        Assert.Empty(PayloadSchemaDiff.Compare("""{"名前":"太郎"}""", unicodeSchema));
+
+        var d = Assert.Single(PayloadSchemaDiff.Compare("""{"名前":"太郎","naïve":1}""", unicodeSchema));
+        Assert.Equal("$.naïve", d.Path);
+        Assert.Equal(SchemaDifferenceKind.UnexpectedProperty, d.Kind);
+    }
+
+    [Fact]
+    public void SchemaDiff_Utf8BomPayload_IsComparedWithoutTheBom()
+    {
+        const string json = """{"id":"1","amount":9.5,"currency":"EUR"}""";
+        var bytes = new byte[] { 0xEF, 0xBB, 0xBF }.Concat(System.Text.Encoding.UTF8.GetBytes(json)).ToArray();
+        var message = Samples.Message("m1") with { Payload = bytes };
+
+        Assert.Equal(json, message.PayloadText);
+        Assert.Empty(PayloadSchemaDiff.Compare(message.PayloadText, Schema));
+    }
+
+    [Fact]
+    public void SchemaDiff_EnumWithObjectValues_MatchesStructurallyRegardlessOfKeyOrder()
+    {
+        const string enumSchema = """{"enum":[{"a":1,"b":[1,2]},{"c":null}]}""";
+
+        Assert.DoesNotContain(PayloadSchemaDiff.Compare("""{"b":[1,2],"a":1}""", enumSchema), d => d.Kind == SchemaDifferenceKind.EnumMismatch);
+        Assert.DoesNotContain(PayloadSchemaDiff.Compare("""{"c":null}""", enumSchema), d => d.Kind == SchemaDifferenceKind.EnumMismatch);
+
+        var mismatch = PayloadSchemaDiff.Compare("""{"a":1,"b":[1,3]}""", enumSchema);
+        var d = Assert.Single(mismatch, x => x.Kind == SchemaDifferenceKind.EnumMismatch);
+        Assert.Equal("$", d.Path);
+    }
+
+    [Fact]
+    public void SchemaDiff_InvalidSchemaJson_ThrowsJsonException()
+    {
+        Assert.ThrowsAny<JsonException>(() => PayloadSchemaDiff.Compare("{}", "{oops"));
     }
 }

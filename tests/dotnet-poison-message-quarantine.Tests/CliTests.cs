@@ -158,6 +158,20 @@ public class CliTests
     }
 
     [Fact]
+    public async Task Diff_InvalidSchemaJson_ExitsWithCodeTwo()
+    {
+        using var db = new TempDatabase();
+        await db.Store.UpsertAsync(Samples.Message("m1"));
+        var schema = Path.Combine(db.Directory, "schema.json");
+        await File.WriteAllTextAsync(schema, "{oops");
+
+        var (code, _, err) = await Run(db, "diff", "m1", "--schema", schema);
+
+        Assert.Equal(2, code);
+        Assert.Contains("schema is not valid JSON", err, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Replay_WritesJsonLinesAndRemovesMessages()
     {
         using var db = new TempDatabase();

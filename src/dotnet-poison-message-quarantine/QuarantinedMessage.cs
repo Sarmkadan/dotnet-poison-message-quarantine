@@ -121,6 +121,8 @@ public sealed record ExceptionCaptureLimits
 /// <summary>A message held in quarantine together with its failure history.</summary>
 public sealed record QuarantinedMessage
 {
+    private static ReadOnlySpan<byte> Utf8Bom => [0xEF, 0xBB, 0xBF];
+
     /// <summary>Gets the message identifier.</summary>
     public required string MessageId { get; init; }
 
@@ -154,8 +156,15 @@ public sealed record QuarantinedMessage
     /// <summary>Gets how many times the message has been replayed out of quarantine.</summary>
     public int ReplayCount { get; init; }
 
-    /// <summary>Gets the payload decoded as UTF-8.</summary>
-    public string PayloadText => System.Text.Encoding.UTF8.GetString(Payload);
+    /// <summary>Gets the payload decoded as UTF-8, without a leading byte order mark.</summary>
+    public string PayloadText
+    {
+        get
+        {
+            ReadOnlySpan<byte> body = Payload;
+            return System.Text.Encoding.UTF8.GetString(body.StartsWith(Utf8Bom) ? body[Utf8Bom.Length..] : body);
+        }
+    }
 
     /// <summary>Converts the quarantined message back into an envelope for replay.</summary>
     public MessageEnvelope ToEnvelope()
