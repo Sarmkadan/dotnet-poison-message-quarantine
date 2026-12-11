@@ -145,6 +145,58 @@ public class CliTests
         Assert.NotNull(await db.Store.GetAsync("recent", "orders"));
     }
 
+    [Fact]
+    public async Task Replay_MisspelledFlag_FailsAndKeepsMessages()
+    {
+        using var db = new TempDatabase();
+        await db.Store.UpsertAsync(Samples.Message("1", "fpA", source: "orders"));
+        await db.Store.UpsertAsync(Samples.Message("2", "fpB", source: "billing"));
+        var outFile = Path.Combine(db.Directory, "out.jsonl");
+
+        var (code, _, err) = await Run(db, "replay", "--out", outFile, "--dry-runn", "--filter", "source=orders");
+
+        Assert.Equal(2, code);
+        Assert.Contains("unknown option '--dry-runn'", err, StringComparison.Ordinal);
+        Assert.Equal(2, (await db.Store.ListAsync(QuarantineFilter.All)).Count);
+        Assert.False(File.Exists(outFile));
+    }
+
+    [Fact]
+    public async Task Purge_ExtraPositional_ReturnsTwo()
+    {
+        using var db = new TempDatabase();
+        await db.Store.UpsertAsync(Samples.Message("old", lastSeen: Samples.T0.AddDays(-8)));
+
+        var (code, _, err) = await Run(db, "purge", "--older-than", "7d", "extra");
+
+        Assert.Equal(2, code);
+        Assert.Contains("unexpected argument 'extra'", err, StringComparison.Ordinal);
+        Assert.NotNull(await db.Store.GetAsync("old", "orders"));
+    }
+
+    [Fact]
+    public async Task Replay_OptionValueLooksLikeOption_ReturnsTwo()
+    {
+        using var db = new TempDatabase();
+
+        var (code, _, err) = await Run(db, "replay", "--out", "--keep");
+
+        Assert.Equal(2, code);
+        Assert.Contains("option --out requires a value", err, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Show_OptionEqualsForm_StillWorks()
+    {
+        using var db = new TempDatabase();
+        await db.Store.UpsertAsync(Samples.Message("m1", source: "orders"));
+
+        var (code, output, _) = await Run(db, "show", "m1", "--source=orders");
+
+        Assert.Equal(0, code);
+        Assert.Contains("source:      orders", output, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("purge", "--older-than", "7x")]
     [InlineData("replay", "--filter", "colour=red", "--dry-run")]
